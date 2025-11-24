@@ -9,6 +9,9 @@ from core.views import (
     upload_face_images,
     recognize_view,
     api_root,
+    dashboard_stats,
+    start_attendance,
+    end_attendance,
 )
 
 urlpatterns = [
@@ -28,10 +31,13 @@ urlpatterns = [
     # 🧑 Face Recognition Endpoint
     path("recognize/", recognize_view, name="recognize"),
 
+    # 📊 Faculty Dashboard Stats
+    path("dashboard-stats/", dashboard_stats, name="dashboard_stats"),
+
     # 🌐 Root API View
     path("", api_root, name="api_root"),
 
     # Attendance control
-    path("start_attendance/", web_capture_upload, name="start_attendance"),
-    path("end_attendance/", web_capture_upload, name="end_attendance"),
+    path("start-attendance/", start_attendance, name="start_attendance"),
+    path("end-attendance/", end_attendance, name="end_attendance"),
 ]

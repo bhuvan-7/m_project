@@ -718,3 +718,147 @@ def end_attendance(request):
         "count_absent": len(absentees),
         "count_total": all_students.count()
     })
+
+
+# =========================
+# Faculty Dashboard Stats
+# =========================
+from django.db.models import Count, Q
+from datetime import timedelta
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsFaculty])
+def dashboard_stats(request):
+    """
+    Returns statistics for Faculty Dashboard:
+    - Total students count
+    - Today's attendance percentage
+    - Weekly average attendance
+    - Active attendance sessions
+    - Weekly attendance trend (last 7 days)
+    - Recent activity log
+    """
+    today = datetime.now().date()
+    week_ago = today - timedelta(days=7)
+
+    # Total Students
+    total_students = Student.objects.count()
+
+    # Students registered this month
+    month_ago = today - timedelta(days=30)
+    students_this_month = Student.objects.filter(
+        user__date_joined__gte=month_ago
+    ).count()
+
+    # Today's Attendance
+    today_present = Attendance.objects.filter(
+        date=today,
+        status="Present"
+    ).values('student').distinct().count()
+
+    today_percentage = round((today_present / total_students * 100), 0) if total_students > 0 else 0
+
+    # Weekly Average Attendance
+    weekly_attendance = Attendance.objects.filter(
+        date__gte=week_ago,
+        date__lte=today,
+        status="Present"
+    ).values('student').distinct().count()
+
+    # Count total possible attendance slots in the week
+    days_in_week = (today - week_ago).days + 1
+    total_possible = total_students * days_in_week if days_in_week > 0 else 1
+    weekly_avg = round((weekly_attendance / total_possible * 100), 0) if total_possible > 0 else 0
+
+    # Active Sessions
+    active_sessions = AttendanceSession.objects.filter(active=True).count()
+
+    # Total Sessions Count
+    total_sessions = AttendanceSession.objects.count()
+
+    # Weekly Attendance Trend (last 7 days)
+    weekly_trend = []
+    days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+
+    for i in range(6, -1, -1):
+        day_date = today - timedelta(days=i)
+        day_present = Attendance.objects.filter(
+            date=day_date,
+            status="Present"
+        ).values('student').distinct().count()
+
+        percentage = round((day_present / total_students * 100), 0) if total_students > 0 else 0
+
+        weekly_trend.append({
+            "day": days[day_date.weekday()],
+            "date": str(day_date),
+            "percentage": int(percentage),
+            "present": day_present,
+            "total": total_students
+        })
+
+    # Recent Activity (last 10 activities)
+    recent_activity = []
+
+    # Recent student registrations
+    recent_students = Student.objects.order_by('-user__date_joined')[:5]
+    for student in recent_students:
+        time_diff = datetime.now(student.user.date_joined.tzinfo) - student.user.date_joined
+        recent_activity.append({
+            "type": "registration",
+            "action": f"New student registered: {student.first_name} {student.last_name or ''}",
+            "time": _format_time_ago(time_diff),
+            "timestamp": student.user.date_joined.isoformat()
+        })
+
+    # Recent attendance sessions
+    recent_sessions = AttendanceSession.objects.order_by('-started_at')[:5]
+    for session in recent_sessions:
+        time_diff = datetime.now(session.started_at.tzinfo) - session.started_at
+        status = "in progress" if session.active else "completed"
+        recent_activity.append({
+            "type": "attendance",
+            "action": f"Attendance taken for Period {session.period} ({status})",
+            "time": _format_time_ago(time_diff),
+            "timestamp": session.started_at.isoformat()
+        })
+
+    # Sort by timestamp and limit to 10
+    recent_activity.sort(key=lambda x: x['timestamp'], reverse=True)
+    recent_activity = recent_activity[:10]
+
+    return Response({
+        "total_students": total_students,
+        "students_this_month": students_this_month,
+        "today_attendance": {
+            "percentage": int(today_percentage),
+            "present": today_present,
+            "total": total_students
+        },
+        "weekly_average": {
+            "percentage": int(weekly_avg),
+            "present": weekly_attendance,
+            "total": total_possible
+        },
+        "active_sessions": active_sessions,
+        "total_sessions": total_sessions,
+        "weekly_trend": weekly_trend,
+        "recent_activity": recent_activity
+    })
+
+
+def _format_time_ago(time_diff):
+    """Helper function to format timedelta into human-readable string"""
+    seconds = int(time_diff.total_seconds())
+
+    if seconds < 60:
+        return "Just now"
+    elif seconds < 3600:
+        minutes = seconds // 60
+        return f"{minutes} min ago" if minutes == 1 else f"{minutes} mins ago"
+    elif seconds < 86400:
+        hours = seconds // 3600
+        return f"{hours} hour ago" if hours == 1 else f"{hours} hours ago"
+    else:
+        days = seconds // 86400
+        return f"{days} day ago" if days == 1 else f"{days} days ago"
