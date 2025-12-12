@@ -114,10 +114,16 @@ const Login = () => {
           {/* Header */}
           <div className="text-center mb-8">
             <h2 className="text-3xl font-bold text-white tracking-wide">
-              Faculty Login
+              Attendance Portal
             </h2>
             <p className="text-gray-400 mt-2 text-sm">
               Sign in to access attendance system
+            </p>
+            <p className="text-gray-500 mt-1 text-xs">
+              Students: Use your email or USN • Password: Your USN
+            </p>
+            <p className="text-gray-600 mt-1 text-xs">
+              Faculty: Use your username
             </p>
           </div>
 
@@ -130,10 +136,10 @@ const Login = () => {
               </div>
             )}
 
-            {/* Username */}
+            {/* Username/Email */}
             <div>
               <label className="block text-sm font-medium text-gray-300 mb-1">
-                Username
+                {username.includes('@') ? 'Email / USN' : 'Email / USN / Username'}
               </label>
               <div className="relative">
                 <User className="absolute left-3 top-3 text-gray-400" />
@@ -141,11 +147,16 @@ const Login = () => {
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Enter username"
+                  placeholder={username.includes('@') ? "Enter your email" : "Enter email, USN, or username"}
                   className="w-full pl-10 pr-3 py-2 bg-gray-800/60 border border-gray-700 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-gray-100 placeholder-gray-500"
                   required
                 />
               </div>
+              {username && !username.includes('@') && (
+                <p className="text-xs text-gray-500 mt-1">
+                  Students: Enter your email or USN (password is your USN)
+                </p>
+              )}
             </div>
 
             {/* Password */}
@@ -192,7 +203,7 @@ const Login = () => {
 
           {/* Footer */}
           <p className="mt-6 text-center text-xs text-gray-500">
-            Secure faculty access • Face Recognition Attendance System
+            Secure access • Face Recognition Attendance System
           </p>
         </div>
       </div>

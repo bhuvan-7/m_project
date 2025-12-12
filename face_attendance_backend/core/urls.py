@@ -12,6 +12,7 @@ from core.views import (
     dashboard_stats,
     start_attendance,
     end_attendance,
+    student_dashboard,
 )
 
 urlpatterns = [
@@ -23,6 +24,9 @@ urlpatterns = [
     path("protected/", protected_route, name="protected"),
     path("student-only/", StudentOnlyView.as_view(), name="student_only"),
     path("faculty-only/", FacultyOnlyView.as_view(), name="faculty_only"),
+    
+    # 📊 Student Dashboard
+    path("student-dashboard/", student_dashboard, name="student_dashboard"),
 
     # 📸 Faculty: Upload/Register student face data
     path("web-capture-upload/", web_capture_upload, name="web_capture_upload"),

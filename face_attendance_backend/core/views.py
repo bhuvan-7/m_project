@@ -219,6 +219,98 @@ def api_root(request):
 # JWT customization
 # =========================
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    def validate(self, attrs):
+        """
+        Custom validation to support email-based login for students.
+        - If username looks like an email, try to find student by email
+        - Also supports USN as username for backward compatibility
+        - Password should be their USN for students
+        """
+        from rest_framework_simplejwt.exceptions import AuthenticationFailed
+        from django.contrib.auth import authenticate
+        
+        username = attrs.get('username')
+        password = attrs.get('password')
+        
+        # Check if username is an email (contains @) - handle student login
+        if '@' in username:
+            user = None
+            student = None
+            
+            # Try username first (since email is now username for students)
+            try:
+                user = User.objects.get(username__iexact=username, role="student")
+                try:
+                    student = user.student_profile
+                except Student.DoesNotExist:
+                    raise AuthenticationFailed("Student profile not found")
+            except User.DoesNotExist:
+                # Not found by username, try by email but filter for students ONLY
+                # Use filter().first() to avoid MultipleObjectsReturned when email matches multiple users
+                user = User.objects.filter(email__iexact=username, role="student").first()
+                
+                if user:
+                    try:
+                        student = user.student_profile
+                    except Student.DoesNotExist:
+                        raise AuthenticationFailed("Student profile not found")
+                else:
+                    # Try Student model as last resort
+                    # Use filter().first() to avoid MultipleObjectsReturned
+                    student = Student.objects.filter(email__iexact=username).first()
+                    if student:
+                        user = student.user
+                    else:
+                        raise AuthenticationFailed("No student found with this email")
+            
+            # Verify password
+            if not user or not student:
+                raise AuthenticationFailed("Invalid authentication data")
+            
+            # Check password against USN or stored password
+            password_valid = False
+            if password == student.usn:
+                password_valid = True
+                # Update password hash if needed
+                if not user.check_password(password):
+                    user.set_password(password)
+                    user.save()
+            elif user.check_password(password):
+                password_valid = True
+            
+            if not password_valid:
+                raise AuthenticationFailed("Invalid email or password")
+            
+            # Replace username in attrs with actual username for parent validation
+            # This ensures parent validate() uses the correct username (not email)
+            attrs['username'] = user.username
+            
+        else:
+            # Not an email - could be USN or regular username
+            # Try to find by username
+            try:
+                user = User.objects.get(username__iexact=username)
+                if user.role == "student":
+                    # It's a student - verify USN password
+                    try:
+                        student = user.student_profile
+                        if password == student.usn:
+                            # Password is USN - update if needed
+                            if not user.check_password(password):
+                                user.set_password(password)
+                                user.save()
+                        elif not user.check_password(password):
+                            raise AuthenticationFailed("Invalid username or password")
+                    except Student.DoesNotExist:
+                        # User exists but no student profile - allow normal auth
+                        pass
+            except User.DoesNotExist:
+                # User not found - let parent handle the error
+                pass
+        
+        # Continue with parent validation (will authenticate using username from attrs)
+        return super().validate(attrs)
+    
     @classmethod
     def get_token(cls, user):
         token = super().get_token(user)
@@ -274,10 +366,17 @@ def web_capture_upload(request):
 
     try:
         with transaction.atomic():
-            username = data["usn"].strip().lower()
             email = data.get("email", "").strip()
+            usn = data["usn"].strip()
             first_name = data.get("first_name", "")
             last_name = data.get("last_name", "")
+            
+            if not email:
+                return Response({"error": "Email is required for student registration."},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Use email as username for students
+            username = email.lower()
 
             # Create or get User
             user, created = User.objects.get_or_create(
@@ -290,8 +389,13 @@ def web_capture_upload(request):
                 },
             )
             if created:
-                user.set_password(data["usn"])  # default password = USN
+                user.set_password(usn)  # default password = USN
                 user.save()
+            else:
+                # Update email if user exists but email changed
+                if user.email != email:
+                    user.email = email
+                    user.save()
 
             # Process student images (now crops only face 160x160)
             count = _process_student_images(data["usn"].strip(), images, data, user)
@@ -299,7 +403,7 @@ def web_capture_upload(request):
         return Response({
             "message": "✅ Student registered successfully (faces cropped to 160x160)",
             "images_saved": count,
-            "username": username,
+            "username": email,  # Return email as username
             "password": "USN (default)",
         })
 
@@ -315,14 +419,31 @@ def web_capture_upload(request):
 @parser_classes([MultiPartParser, FormParser])
 def upload_face_images(request):
     usn = request.data.get("usn")
+    email = request.data.get("email", "").strip()
     files = request.FILES.getlist("images")
     if not usn or not files:
         return Response({"error": "Missing USN or images"}, status=status.HTTP_400_BAD_REQUEST)
+    
+    if not email:
+        return Response({"error": "Email is required for student registration"}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
         images_b64 = [base64.b64encode(file.read()).decode() for file in files]
         with transaction.atomic():
-            user, _ = User.objects.get_or_create(username=usn, defaults={"role": "student"})
+            # Use email as username
+            username = email.lower()
+            user, created = User.objects.get_or_create(
+                username=username,
+                defaults={
+                    "email": email,
+                    "role": "student",
+                    "first_name": request.data.get("first_name", ""),
+                    "last_name": request.data.get("last_name", ""),
+                }
+            )
+            if created:
+                user.set_password(usn)  # Password is USN
+                user.save()
             count = _process_student_images(usn.strip(), images_b64, request.data, user)
         return Response({"message": "Student registered successfully", "images_saved": count})
     except Exception as e:
@@ -950,3 +1071,160 @@ def _format_time_ago(time_diff):
     else:
         days = seconds // 86400
         return f"{days} day ago" if days == 1 else f"{days} days ago"
+
+
+# =========================
+# Student Dashboard API
+# =========================
+from django.db.models import Count, Q, Sum
+from django.utils import timezone
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsStudent])
+def student_dashboard(request):
+    """
+    Returns student dashboard data:
+    - Student profile information
+    - Overall attendance statistics
+    - Today's attendance
+    - Weekly attendance trend
+    - Recent attendance records
+    - Monthly attendance summary
+    """
+    try:
+        # Get student profile
+        student = Student.objects.get(user=request.user)
+    except Student.DoesNotExist:
+        return Response(
+            {"error": "Student profile not found"},
+            status=status.HTTP_404_NOT_FOUND
+        )
+    
+    today = timezone.now().date()
+    week_ago = today - timedelta(days=7)
+    month_ago = today - timedelta(days=30)
+    
+    # Get all attendance records for this student
+    all_attendance = Attendance.objects.filter(student=student)
+    
+    # Overall statistics
+    total_present = all_attendance.filter(status="Present").count()
+    total_absent = all_attendance.filter(status="Absent").count()
+    total_records = total_present + total_absent
+    overall_percentage = round((total_present / total_records * 100), 1) if total_records > 0 else 0
+    
+    # Today's attendance
+    today_attendance = all_attendance.filter(date=today)
+    today_status = "Not marked"
+    today_periods = []
+    if today_attendance.exists():
+        today_records = today_attendance.order_by('period')
+        today_status = "Present" if today_records.filter(status="Present").exists() else "Absent"
+        today_periods = [
+            {
+                "period": record.period,
+                "status": record.status,
+                "marked_at": record.marked_at.isoformat()
+            }
+            for record in today_records
+        ]
+    
+    # Weekly attendance trend (last 7 days)
+    weekly_trend = []
+    for i in range(6, -1, -1):
+        day_date = today - timedelta(days=i)
+        day_attendance = all_attendance.filter(date=day_date)
+        
+        present_count = day_attendance.filter(status="Present").count()
+        absent_count = day_attendance.filter(status="Absent").count()
+        total_day = present_count + absent_count
+        
+        day_name = day_date.strftime("%A")
+        day_short = day_date.strftime("%d %b")
+        
+        weekly_trend.append({
+            "day": day_name,
+            "date": str(day_date),
+            "date_short": day_short,
+            "present": present_count,
+            "absent": absent_count,
+            "total": total_day,
+            "percentage": round((present_count / total_day * 100), 1) if total_day > 0 else 0
+        })
+    
+    # Weekly statistics
+    weekly_attendance = all_attendance.filter(date__gte=week_ago, date__lte=today)
+    weekly_present = weekly_attendance.filter(status="Present").count()
+    weekly_total = weekly_attendance.count()
+    weekly_percentage = round((weekly_present / weekly_total * 100), 1) if weekly_total > 0 else 0
+    
+    # Monthly statistics
+    monthly_attendance = all_attendance.filter(date__gte=month_ago, date__lte=today)
+    monthly_present = monthly_attendance.filter(status="Present").count()
+    monthly_total = monthly_attendance.count()
+    monthly_percentage = round((monthly_present / monthly_total * 100), 1) if monthly_total > 0 else 0
+    
+    # Recent attendance records (last 20)
+    recent_records = all_attendance.order_by('-date', '-marked_at')[:20]
+    recent_attendance_list = [
+        {
+            "date": str(record.date),
+            "date_formatted": record.date.strftime("%d %b %Y"),
+            "day": record.date.strftime("%A"),
+            "period": record.period,
+            "status": record.status,
+            "marked_at": record.marked_at.isoformat()
+        }
+        for record in recent_records
+    ]
+    
+    # Attendance by period (overall)
+    period_stats = {}
+    for period in all_attendance.values_list('period', flat=True).distinct():
+        period_attendance = all_attendance.filter(period=period)
+        period_present = period_attendance.filter(status="Present").count()
+        period_total = period_attendance.count()
+        period_stats[period] = {
+            "present": period_present,
+            "total": period_total,
+            "percentage": round((period_present / period_total * 100), 1) if period_total > 0 else 0
+        }
+    
+    # Student profile data
+    profile = {
+        "usn": student.usn,
+        "first_name": student.first_name,
+        "last_name": student.last_name or "",
+        "email": student.email or "",
+        "phone": student.phone or "",
+        "branch": student.branch or "",
+        "semester": student.semester
+    }
+    
+    return Response({
+        "profile": profile,
+        "overall_stats": {
+            "total_present": total_present,
+            "total_absent": total_absent,
+            "total_records": total_records,
+            "percentage": overall_percentage
+        },
+        "today": {
+            "status": today_status,
+            "periods": today_periods,
+            "date": str(today)
+        },
+        "weekly_stats": {
+            "present": weekly_present,
+            "total": weekly_total,
+            "percentage": weekly_percentage
+        },
+        "monthly_stats": {
+            "present": monthly_present,
+            "total": monthly_total,
+            "percentage": monthly_percentage
+        },
+        "weekly_trend": weekly_trend,
+        "recent_attendance": recent_attendance_list,
+        "period_statistics": period_stats
+    })
