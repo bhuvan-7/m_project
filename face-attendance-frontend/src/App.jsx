@@ -13,7 +13,7 @@ const App = () => {
   }, [])
 
   return (
-    <div className="relative h-screen w-screen bg-[#0b0e17] overflow-hidden text-white">
+    <div className="relative min-h-screen w-screen bg-[#0b0e17] overflow-y-auto text-white">
       {/* Background Particles */}
       <Particles
         id="tsparticles"

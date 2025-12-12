@@ -35,9 +35,14 @@ def get_embedding(face_pixels):
     arr = np.asarray(face_pixels).astype("float32")
     if arr.ndim != 3 or arr.shape[:2] != (160, 160):
         raise ValueError("get_embedding expects (160,160,3) RGB image")
-    face_pixels = prewhiten(arr)
-    embeddings = _embedder.embeddings([face_pixels])
+    
+    # FaceNet.embeddings() expects a LIST of images, not a batch array
+    # DON'T prewhiten - it destroys discriminative information for this model
+    # Pass raw images directly
+    embeddings = _embedder.embeddings([arr])
     embedding = embeddings[0]
+    
+    # L2 normalize
     embedding = normalize(embedding.reshape(1, -1))[0]
     return embedding
 
@@ -98,7 +103,13 @@ def generate_embeddings(student_root, label):
     # Train KNN classifier only when >= 2 classes
     classes_count = len(label_encoder.classes_)
     if classes_count > 1:
-        classifier = KNeighborsClassifier(n_neighbors=3, metric="euclidean")
+        # For normalized embeddings, euclidean distance is more reliable
+        # (cosine distance doesn't work well on normalized vectors)
+        classifier = KNeighborsClassifier(
+            n_neighbors=min(3, classes_count - 1),
+            metric="euclidean",
+            weights="distance"
+        )
         classifier.fit(X, y_encoded)
 
         with open(CLF_PATH, "wb") as f:

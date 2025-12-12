@@ -528,7 +528,7 @@ def recognize_view(request):
     - Logs attendance if confidence >= threshold
     """
     try:
-        classifier, label_encoder = _load_models()
+        classifier, label_encoder = get_classifier()
     except Exception as e:
         return Response({"error": f"Model load error: {e}"}, status=500)
 
@@ -567,43 +567,124 @@ def recognize_view(request):
                 # --- Preprocess for FaceNet ---
                 face_rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
                 face_resized = cv2.resize(face_rgb, (160, 160))
+                # get_embedding already returns L2-normalized embeddings
                 emb = get_embedding(face_resized).reshape(1, -1).astype("float32")
-
-                # ✅ L2-normalize (critical!)
-                emb = emb / np.linalg.norm(emb, axis=1, keepdims=True)
 
                 # --- Prediction ---
                 usn_pred, confidence, second_conf = "unknown", 0.0, 0.0
-                if hasattr(classifier, "predict_proba"):
-                    probs = classifier.predict_proba(emb)[0]
-                    best_idx = int(np.argmax(probs))
-                    second_idx = int(np.argsort(probs)[-2]) if len(probs) > 1 else best_idx
+                predicted_usn = None
+                
+                # For normalized embeddings, euclidean distance in embedding space
+                try:
+                    if hasattr(classifier, "kneighbors"):  # KNN classifier
+                        # Get k nearest neighbors using euclidean distance
+                        k = min(5, getattr(classifier, 'n_neighbors', 3))
+                        distances, indices = classifier.kneighbors(emb, n_neighbors=k)
+                        distances = distances[0]  # euclidean distances
+                        indices_flat = indices[0]
 
-                    confidence = float(probs[best_idx])
-                    second_conf = float(probs[second_idx])
-                    predicted_usn = label_encoder.classes_[best_idx]
+                        # Debug: show neighbor sample indices and distances
+                        print(f"[DEBUG] kneighbors indices={indices_flat}, distances={distances}")
 
-                    if classifier.__class__.__name__ == "SVC":
-                        UNKNOWN_THRESHOLD = 0.50   # allow >=50%
-                        MARGIN = 0.01              # tiny margin is fine
-                    else:  # KNN
+                        # If classifier exposes predict_proba, prefer it (SVC with prob or similar)
+                        if hasattr(classifier, 'predict_proba'):
+                            probs = classifier.predict_proba(emb)[0]
+                            best_enc = int(np.argmax(probs))
+                            second_enc = int(np.argsort(probs)[-2]) if len(probs) > 1 else best_enc
+                            confidence = float(probs[best_enc])
+                            second_conf = float(probs[second_enc])
+                            predicted_usn = label_encoder.classes_[best_enc]
+                            print(f"[DEBUG] predict_proba used. best_enc={best_enc}, label={predicted_usn}, conf={confidence}, probs_head={probs[:5]}")
+                        else:
+                            # Convert euclidean distances to similarities and aggregate per-class
+                            similarities = np.exp(-distances)
+                            # classifier._y holds the encoded label for each training sample (scikit-learn KNN)
+                            if hasattr(classifier, '_y'):
+                                neigh_enc = classifier._y[indices_flat]
+                                print(f"[DEBUG] neighbor encoded labels: {neigh_enc}")
+                                class_scores = {}
+                                for enc, sim in zip(neigh_enc, similarities):
+                                    class_scores[enc] = class_scores.get(enc, 0.0) + float(sim)
+
+                                # Sort classes by aggregated score
+                                sorted_scores = sorted(class_scores.items(), key=lambda x: x[1], reverse=True)
+                                best_enc = sorted_scores[0][0]
+                                second_enc = sorted_scores[1][0] if len(sorted_scores) > 1 else best_enc
+                                total_score = sum(v for _, v in sorted_scores) or 1.0
+                                confidence = float(sorted_scores[0][1] / total_score)
+                                second_conf = float(sorted_scores[1][1] / total_score) if len(sorted_scores) > 1 else 0.0
+                                predicted_usn = label_encoder.classes_[best_enc]
+                                print(f"[DEBUG] aggregated class_scores={class_scores}, best_enc={best_enc}, label={predicted_usn}")
+                        # Additional debug: show classifier and label encoder mappings
+                        try:
+                            cls_map = getattr(classifier, 'classes_', None)
+                            print(f"[DEBUG] classifier.classes_={cls_map}, label_encoder.classes_={label_encoder.classes_}")
+                        except Exception:
+                            pass
+
+                        # If we still don't have a predicted_usn (no predict_proba and no _y aggregation),
+                        # use the classifier.predict() fallback to get an encoded label.
+                        if predicted_usn is None:
+                            try:
+                                pred_enc = int(classifier.predict(emb)[0])
+                                predicted_usn = label_encoder.classes_[pred_enc]
+                                confidence = float(np.exp(-distances[0]))
+                                second_conf = float(np.exp(-distances[1])) if len(distances) > 1 else 0.0
+                                print(f"[DEBUG] Fallback predict used. pred_enc={pred_enc}, label={predicted_usn}, conf_approx={confidence}")
+                            except Exception:
+                                # leave predicted_usn as None and confidence as-is
+                                pass
+
+                        # Require confident match with clear separation from second-best
+                        # Loosened thresholds to reduce false negatives observed in tests
                         UNKNOWN_THRESHOLD = 0.60
-                        MARGIN = 0.20
-            # small margin is enough
+                        MARGIN = 0.05
 
+                        accepted = False
+                        print(f"[DEBUG] Before acceptance check: predicted_usn={predicted_usn}, confidence={confidence}, second_conf={second_conf}")
+                        if confidence >= UNKNOWN_THRESHOLD and (confidence - second_conf) >= MARGIN:
+                            usn_pred = predicted_usn
+                            accepted = True
 
-                    if confidence >= UNKNOWN_THRESHOLD and (confidence - second_conf) >= MARGIN:
-                        usn_pred = predicted_usn
+                        print(f"🎯 KNN Pred={predicted_usn}, conf={confidence:.3f}, second={second_conf:.3f}, accepted={accepted}")
+                    
+                    # Fallback: use predict_proba if available (for SVC with probability=True)
+                    elif hasattr(classifier, "predict_proba"):
+                        probs = classifier.predict_proba(emb)[0]
+                        best_idx = int(np.argmax(probs))
+                        second_idx = int(np.argsort(probs)[-2]) if len(probs) > 1 else best_idx
 
-                    print(f"🔮 Pred={predicted_usn}, conf={confidence:.2f}, "
-                          f"second={second_conf:.2f}, accepted={usn_pred != 'unknown'}")
-                else:
-                    pred_label_enc = classifier.predict(emb)[0]
-                    usn_pred = label_encoder.inverse_transform([pred_label_enc])[0]
-                    confidence = 1.0
+                        confidence = float(probs[best_idx])
+                        second_conf = float(probs[second_idx])
+                        predicted_usn = label_encoder.classes_[best_idx]
+
+                        UNKNOWN_THRESHOLD = 0.5
+                        MARGIN = 0.1
+
+                        if confidence >= UNKNOWN_THRESHOLD and (confidence - second_conf) >= MARGIN:
+                            usn_pred = predicted_usn
+
+                        print(f"📊 SVC Pred={predicted_usn}, conf={confidence:.3f}, "
+                              f"second={second_conf:.3f}, margin={confidence - second_conf:.3f}, "
+                              f"accepted={usn_pred != 'unknown'}")
+                    
+                    else:
+                        # Last resort: simple prediction without confidence
+                        pred_label_enc = classifier.predict(emb)[0]
+                        usn_pred = label_encoder.inverse_transform([pred_label_enc])[0]
+                        confidence = 0.85
+                        print(f"✓ Simple Pred={usn_pred}, conf={confidence:.3f}")
+                        
+                except Exception as pred_err:
+                    print(f"⚠️ Prediction failed: {pred_err}")
+                    import traceback
+                    traceback.print_exc()
+                    confidence = 0.0
 
                 # --- Map to student + log attendance ---
                 student_name = "Unknown"
+                # If we have a predicted USN (passed thresholds) keep it in the response
+                # but only log attendance when the corresponding Student exists in the DB.
                 if usn_pred != "unknown":
                     try:
                         student = Student.objects.get(usn=usn_pred)
@@ -625,7 +706,14 @@ def recognize_view(request):
                             "confidence": round(confidence, 3)
                         })
                     except Student.DoesNotExist:
-                        usn_pred, student_name = "unknown", "Unknown"
+                        # Keep the predicted USN in the response but don't create attendance
+                        # Student record is missing; return name as Unknown and don't mark present.
+                        recognized_students.append({
+                            "usn": usn_pred,
+                            "name": "Unknown",
+                            "status": "NotLogged",
+                            "confidence": round(confidence, 3)
+                        })
 
                 faces_data.append({
                     "x": x, "y": y, "w": w, "h": h,

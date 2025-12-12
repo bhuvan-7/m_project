@@ -61,13 +61,14 @@ def train_classifier(use_knn=False, n_neighbors=3):
 
     # Choose classifier
     if use_knn:
-        # ✅ Distance-weighted KNN (better probability estimates)
+        # ✅ KNN with euclidean distance (best for normalized FaceNet embeddings)
+        # For L2-normalized embeddings, euclidean works better than cosine
         classifier = KNeighborsClassifier(
-            n_neighbors=n_neighbors,
+            n_neighbors=min(3, len(set(y)) - 1),  # Adaptive k
             metric="euclidean",
             weights="distance"
         )
-        clf_name = f"KNN (k={n_neighbors}, distance-weighted)"
+        clf_name = f"KNN (k={classifier.n_neighbors}, euclidean, distance-weighted)"
     else:
         # ✅ Linear SVC with probability estimates
         classifier = SVC(
