@@ -3,6 +3,7 @@ import { Link, Routes, Route, useLocation, useNavigate } from "react-router-dom"
 import axios from "axios";
 import WebRegister from "./WebRegister";
 import Recognition from "./Recognition";
+import AttendanceRecords from "./AttendanceRecords";
 
 const FacultyDashboard = () => {
   const location = useLocation();
@@ -101,6 +102,16 @@ const FacultyDashboard = () => {
               }`}
             >
               Take Attendance
+            </Link>
+            <Link
+              to="/faculty/attendance-records"
+              className={`transition-all duration-300 font-medium px-4 py-2 rounded-lg ${
+                location.pathname.includes("attendance-records")
+                  ? "bg-cyan-500/20 text-cyan-400 border border-cyan-400/30"
+                  : "text-slate-300 hover:text-cyan-400 hover:bg-slate-800/50"
+              }`}
+            >
+              Attendance Records
             </Link>
 
             {/* Logout Button */}
@@ -304,6 +315,9 @@ const FacultyDashboard = () => {
 
             {/* Recognition Page */}
             <Route path="recognition" element={<Recognition />} />
+
+            {/* Attendance Records Page */}
+            <Route path="attendance-records" element={<AttendanceRecords />} />
           </Routes>
         </div>
       </main>

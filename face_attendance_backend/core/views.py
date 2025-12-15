@@ -398,7 +398,7 @@ def web_capture_upload(request):
                     user.save()
 
             # Process student images (now crops only face 160x160)
-            count = _process_student_images(data["usn"].strip(), images, data, user)
+            count = _process_student_images(usn, images, data, user)
 
         return Response({
             "message": "✅ Student registered successfully (faces cropped to 160x160)",
@@ -1227,4 +1227,84 @@ def student_dashboard(request):
         "weekly_trend": weekly_trend,
         "recent_attendance": recent_attendance_list,
         "period_statistics": period_stats
+    })
+
+
+# =========================
+# Faculty Attendance Records
+# =========================
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsFaculty])
+def faculty_attendance_records(request):
+    """
+    Returns all attendance records for faculty dashboard with filtering options.
+    Filters: name (student name), date, period
+    """
+    from django.db.models import Q
+    from datetime import datetime
+    
+    # Get filter parameters
+    name_filter = request.GET.get('name', '').strip()
+    date_filter = request.GET.get('date', '').strip()
+    period_filter = request.GET.get('period', '').strip()
+    
+    # Start with all attendance records
+    attendance_queryset = Attendance.objects.select_related('student', 'student__user').all()
+    
+    # Apply filters
+    if name_filter:
+        # Filter by student name (first_name, last_name, or USN)
+        attendance_queryset = attendance_queryset.filter(
+            Q(student__first_name__icontains=name_filter) |
+            Q(student__last_name__icontains=name_filter) |
+            Q(student__usn__icontains=name_filter) |
+            Q(student__email__icontains=name_filter)
+        )
+    
+    if date_filter:
+        try:
+            # Try to parse date in YYYY-MM-DD format
+            filter_date = datetime.strptime(date_filter, '%Y-%m-%d').date()
+            attendance_queryset = attendance_queryset.filter(date=filter_date)
+        except ValueError:
+            # If date format is invalid, ignore the filter
+            pass
+    
+    if period_filter:
+        attendance_queryset = attendance_queryset.filter(period__iexact=period_filter)
+    
+    # Order by date (newest first), then by period
+    attendance_queryset = attendance_queryset.order_by('-date', 'period', 'student__first_name')
+    
+    # Build response data
+    attendance_list = []
+    for record in attendance_queryset:
+        student = record.student
+        attendance_list.append({
+            "id": record.id,
+            "student_name": f"{student.first_name} {student.last_name or ''}".strip(),
+            "usn": student.usn,
+            "email": student.email or "",
+            "date": str(record.date),
+            "period": record.period,
+            "status": record.status,
+            "marked_at": record.marked_at.isoformat() if record.marked_at else None,
+            "branch": student.branch or "",
+            "semester": student.semester
+        })
+    
+    # Get unique periods and dates for filter dropdowns
+    all_periods = sorted(Attendance.objects.values_list('period', flat=True).distinct())
+    all_dates = sorted(Attendance.objects.values_list('date', flat=True).distinct(), reverse=True)[:30]  # Last 30 dates
+    
+    return Response({
+        "attendance_records": attendance_list,
+        "total_records": len(attendance_list),
+        "filters": {
+            "name": name_filter,
+            "date": date_filter,
+            "period": period_filter
+        },
+        "available_periods": all_periods,
+        "recent_dates": [str(d) for d in all_dates]
     })

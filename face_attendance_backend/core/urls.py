@@ -13,6 +13,7 @@ from core.views import (
     start_attendance,
     end_attendance,
     student_dashboard,
+    faculty_attendance_records,
 )
 
 urlpatterns = [
@@ -27,6 +28,9 @@ urlpatterns = [
     
     # 📊 Student Dashboard
     path("student-dashboard/", student_dashboard, name="student_dashboard"),
+    
+    # 📊 Faculty Attendance Records
+    path("faculty-attendance-records/", faculty_attendance_records, name="faculty_attendance_records"),
 
     # 📸 Faculty: Upload/Register student face data
     path("web-capture-upload/", web_capture_upload, name="web_capture_upload"),
