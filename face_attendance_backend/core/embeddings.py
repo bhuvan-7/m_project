@@ -1,6 +1,7 @@
 # core/embeddings.py
 
 import os
+import logging
 import numpy as np
 import pickle
 from keras_facenet import FaceNet
@@ -16,6 +17,8 @@ os.makedirs(EMB_DIR, exist_ok=True)
 EMB_PATH = os.path.join(EMB_DIR, "embeddings.npz")
 CLF_PATH = os.path.join(EMB_DIR, "classifier.pkl")
 ENC_PATH = os.path.join(EMB_DIR, "label_encoder.pkl")
+
+logger = logging.getLogger(__name__)
 
 # Load FaceNet once (singleton)
 _embedder = FaceNet()
@@ -56,7 +59,7 @@ def generate_embeddings(student_root, label):
     for subfolder in ["original", "augmented"]:
         folder_path = os.path.join(student_root, subfolder)
         if not os.path.isdir(folder_path):
-            print(f"[WARN] Missing folder: {folder_path}")
+            logger.warning("Missing folder: %s", folder_path)
             continue
 
         for filename in sorted(os.listdir(folder_path)):
@@ -70,16 +73,16 @@ def generate_embeddings(student_root, label):
                 X_new.append(embedding)
                 y_new.append(label)
             except Exception as e:
-                print(f"[WARN] Skipping {img_path}: {e}")
+                logger.warning("Skipping %s: %s", img_path, e)
 
     if not X_new:
-        print(f"[WARN] No valid images found for label '{label}' in original+augmented")
+        logger.warning("No valid images found for label '%s' in original+augmented", label)
         if os.path.exists(EMB_PATH):
             data = np.load(EMB_PATH, allow_pickle=True)
-            return {"embeddings_added": 0, "total_embeddings": data['X'].shape[0]}
+            return {"embeddings_added": 0, "total_embeddings": int(data['X'].shape[0])}
         return {"embeddings_added": 0, "total_embeddings": 0}
 
-    print(f"[DEBUG] Processed {len(X_new)} images (original+augmented) for label '{label}'")
+    logger.debug("Processed %d images (original+augmented) for label '%s'", len(X_new), label)
 
     X_new, y_new = np.array(X_new), np.array(y_new)
 
@@ -94,6 +97,7 @@ def generate_embeddings(student_root, label):
 
     # Save updated embeddings
     np.savez_compressed(EMB_PATH, X=X, y=y)
+    logger.info("Saved embeddings to %s (total_samples=%d)", EMB_PATH, len(X))
 
     # Train LabelEncoder
     label_encoder = LabelEncoder()
@@ -117,7 +121,7 @@ def generate_embeddings(student_root, label):
         with open(ENC_PATH, "wb") as f:
             pickle.dump(label_encoder, f)
 
-        print(f"[INFO] Embeddings updated → Total students: {classes_count} (KNN classifier saved)")
+        logger.info("Embeddings updated → Total students: %d (KNN classifier saved)", classes_count)
     else:
         with open(ENC_PATH, "wb") as f:
             pickle.dump(label_encoder, f)
@@ -126,6 +130,8 @@ def generate_embeddings(student_root, label):
                 os.remove(CLF_PATH)
             except Exception:
                 pass
-        print("[WARN] Only one class found → classifier not trained yet (need >=2 classes).")
+        logger.warning("Only one class found → classifier not trained yet (need >=2 classes).")
+
+    logger.info("generate_embeddings result: embeddings_added=%d, total_embeddings=%d", len(X_new), len(X))
 
     return {"embeddings_added": len(X_new), "total_embeddings": len(X)}

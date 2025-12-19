@@ -148,8 +148,10 @@ def _process_student_images(usn, images, student_data, user):
     augment_images(original_dir, augmented_dir, num_augmented=50)
 
     from .embeddings import generate_embeddings
-    generate_embeddings(original_dir, usn)
-    generate_embeddings(augmented_dir, usn)
+    res_orig = generate_embeddings(original_dir, usn)
+    res_aug = generate_embeddings(augmented_dir, usn)
+    logger.info("generate_embeddings results for %s: original=%s augmented=%s", usn, res_orig, res_aug)
+    print(f"[INFO] Embeddings generated for {usn}: original={res_orig}, augmented={res_aug}")
 
     return len(saved_paths)
 
