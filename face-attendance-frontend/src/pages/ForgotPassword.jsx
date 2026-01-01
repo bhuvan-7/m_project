@@ -100,7 +100,7 @@ const ForgotPassword = () => {
                 animate={{ opacity: 1, y: 0 }}
                 className="w-full max-w-md bg-slate-900/60 backdrop-blur-xl border border-slate-700/50 rounded-2xl p-8 shadow-2xl relative z-10"
             >
-                <Link to="/login" className="absolute top-8 left-8 text-slate-400 hover:text-white transition-colors">
+                <Link to="/" className="absolute top-8 left-8 text-slate-400 hover:text-white transition-colors">
                     <ArrowLeft size={20} />
                 </Link>
 
