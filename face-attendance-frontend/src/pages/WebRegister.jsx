@@ -315,31 +315,76 @@ const WebRegister = () => {
             <div className="flex-1 min-h-0 overflow-hidden p-4">
               {showCamera ? (
                 <div className="h-full flex flex-col gap-3">
-                  <div className="relative flex-shrink-0 w-full">
-                    <div className="w-full max-h-[42vh] aspect-video mx-auto">
-                      <div className="relative border-2 border-cyan-400/50 rounded-lg overflow-hidden w-full h-full">
-                        <Webcam
-                          ref={webcamRef}
-                          screenshotFormat="image/jpeg"
-                          className="w-full h-full object-cover"
-                          videoConstraints={{ facingMode: "user" }}
-                        />
-                        <div className="absolute top-2 right-2 flex items-center gap-1.5 px-2 py-1 bg-red-500/90 rounded-full">
-                          <div className="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></div>
-                          <span className="text-xs font-semibold text-white">REC</span>
-                        </div>
+                  {capturedImages.length === 25 ? (
+                    <div className="h-full flex flex-col items-center justify-center gap-6 animate-fadeIn">
+                      <div className="w-20 h-20 bg-green-500/10 rounded-full flex items-center justify-center border border-green-500/50 shadow-[0_0_20px_rgba(34,197,94,0.3)]">
+                        <svg className="w-10 h-10 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                        </svg>
+                      </div>
+                      <div className="text-center space-y-2">
+                        <h3 className="text-xl font-bold text-white">Capture Complete</h3>
+                        <p className="text-sm text-slate-400">Successfully captured 25 reference images.</p>
+                      </div>
+                      <div className="flex flex-col w-full max-w-[240px] gap-3 mt-2">
+                        <button
+                          onClick={handleSubmit}
+                          disabled={loading}
+                          className="w-full px-4 py-3 bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-500 hover:to-emerald-500 rounded-lg text-sm text-white font-bold shadow-lg transition-all transform hover:scale-[1.02] flex items-center justify-center gap-2"
+                        >
+                          {loading ? (
+                            <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                            </svg>
+                          ) : (
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            </svg>
+                          )}
+                          Register Student
+                        </button>
+                        <button
+                          onClick={captureMultiple}
+                          disabled={loading}
+                          className="w-full px-4 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-600 hover:border-slate-500 rounded-lg text-sm text-slate-300 font-semibold transition-all flex items-center justify-center gap-2"
+                        >
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                          </svg>
+                          Recapture Images
+                        </button>
                       </div>
                     </div>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="relative flex-shrink-0 w-full">
+                        <div className="w-full max-h-[42vh] aspect-video mx-auto">
+                          <div className="relative border-2 border-cyan-400/50 rounded-lg overflow-hidden w-full h-full">
+                            <Webcam
+                              ref={webcamRef}
+                              screenshotFormat="image/jpeg"
+                              className="w-full h-full object-cover"
+                              videoConstraints={{ facingMode: "user" }}
+                            />
+                            <div className="absolute top-2 right-2 flex items-center gap-1.5 px-2 py-1 bg-red-500/90 rounded-full">
+                              <div className="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></div>
+                              <span className="text-xs font-semibold text-white">REC</span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
 
-                  <div className="flex-shrink-0">
-                    <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                      <div 
-                        className="h-full bg-gradient-to-r from-blue-500 to-cyan-500 transition-all duration-300"
-                        style={{ width: `${(capturedImages.length / 25) * 100}%` }}
-                      ></div>
-                    </div>
-                  </div>
+                      <div className="flex-shrink-0">
+                        <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-blue-500 to-cyan-500 transition-all duration-300"
+                            style={{ width: `${(capturedImages.length / 25) * 100}%` }}
+                          ></div>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="h-full flex flex-col items-center justify-center gap-4">

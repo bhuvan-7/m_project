@@ -1,0 +1,11 @@
+# ONNX Models
+*.onnx
+models/*.onnx
+
+# Python
+__pycache__/
+*.pyc
+
+# Django
+db.sqlite3
+media/

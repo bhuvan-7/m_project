@@ -1,14 +1,12 @@
 # core/rebuild_embeddings.py
-
 import os
 import sys
 import django
 import numpy as np
 import pickle
-from keras_facenet import FaceNet
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.preprocessing import LabelEncoder, normalize
+import cv2
 from PIL import Image
+from pathlib import Path
 
 # -------------------
 # Setup Django (for -m execution)
@@ -21,107 +19,123 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "face_attendance_backend.setting
 django.setup()
 
 from django.conf import settings
+from core.face_detector import SCRFDHandler
+from core.arcface_handler import ArcFaceHandler
 
 # -------------------
 # Paths
 # -------------------
-STUDENTS_DIR = os.path.join(settings.MEDIA_ROOT, "students")
-EMB_DIR = os.path.join(settings.MEDIA_ROOT, "embeddings")
-os.makedirs(EMB_DIR, exist_ok=True)
-
-EMB_PATH = os.path.join(EMB_DIR, "embeddings.npz")
-CLF_PATH = os.path.join(EMB_DIR, "classifier.pkl")
-ENC_PATH = os.path.join(EMB_DIR, "label_encoder.pkl")
-
-# -------------------
-# FaceNet Embedder
-# -------------------
-_embedder = FaceNet()
-
-def prewhiten(x: np.ndarray) -> np.ndarray:
-    """Standardize mean/variance of image pixels."""
-    mean, std = np.mean(x), np.std(x)
-    std_adj = np.maximum(std, 1.0 / np.sqrt(x.size))
-    return (x - mean) / std_adj
-
-def get_embedding(face_pixels: np.ndarray) -> np.ndarray:
-    """Return L2-normalized FaceNet embedding."""
-    arr = np.asarray(face_pixels).astype("float32")
-    if arr.shape != (160, 160, 3):
-        raise ValueError("get_embedding expects a (160,160,3) RGB image")
-    arr = prewhiten(arr)
-    embeddings = _embedder.embeddings([arr])
-    emb = embeddings[0]
-    return normalize(emb.reshape(1, -1))[0]
+STUDENTS_DIR = Path(settings.MEDIA_ROOT) / "students"
+EMB_DIR = Path(settings.MEDIA_ROOT) / "embeddings"
+EMB_DIR.mkdir(parents=True, exist_ok=True)
+EMB_PKL_PATH = EMB_DIR / "embeddings.pkl"
 
 # -------------------
 # Rebuild Function
 # -------------------
 def rebuild_embeddings():
-    X, y = [], []
-
-    if not os.path.isdir(STUDENTS_DIR):
+    if not STUDENTS_DIR.exists():
         print(f"[ERROR] Students folder not found: {STUDENTS_DIR}")
         return
 
-    for student_id in sorted(os.listdir(STUDENTS_DIR)):
-        student_root = os.path.join(STUDENTS_DIR, student_id)
-        if not os.path.isdir(student_root):
-            continue
-
-        total_images = 0
-        for subfolder in ["original", "augmented"]:
-            folder_path = os.path.join(student_root, subfolder)
-            if not os.path.isdir(folder_path):
-                continue
-
-            for filename in sorted(os.listdir(folder_path)):
-                if not filename.lower().endswith((".jpg", ".jpeg", ".png")):
-                    continue
-                img_path = os.path.join(folder_path, filename)
-                try:
-                    img = Image.open(img_path).convert("RGB").resize((160, 160))
-                    embedding = get_embedding(img)
-                    X.append(embedding)
-                    y.append(student_id)
-                    total_images += 1
-                except Exception as e:
-                    print(f"[WARN] Skipping {img_path}: {e}")
-
-        print(f"[DEBUG] {student_id}: {total_images} images processed.")
-
-    if not X:
-        print("[ERROR] No embeddings generated. Check dataset folders.")
+    # Initialize models
+    try:
+        detector = SCRFDHandler()
+        recognizer = ArcFaceHandler()
+    except Exception as e:
+        print(f"[ERROR] Failed to load models: {e}")
         return
 
-    X, y = np.array(X), np.array(y)
+    # Store: { "USN": mean_embedding_vector }
+    student_embeddings = {}
 
-    # Save embeddings
-    np.savez_compressed(EMB_PATH, X=X, y=y)
+    print(f"[INFO] Scanning {STUDENTS_DIR}...")
 
-    # Encode labels
-    label_encoder = LabelEncoder()
-    y_encoded = label_encoder.fit_transform(y)
+    # Walk through student folders
+    if not STUDENTS_DIR.exists():
+         # Maybe 'student_faces' is the actual dir? views.py uses 'student_faces' in _ensure
+         # Let's check settings.MEDIA_ROOT
+         pass
 
-    with open(ENC_PATH, "wb") as f:
-        pickle.dump(label_encoder, f)
+    # Actually in views.py: Path(settings.MEDIA_ROOT) / "student_faces" / usn
+    # The PROPOSAL said STUDENTS_DIR = ... / "students". That might be wrong relative to views.py.
+    # checking views.py line 95: base_dir = Path(settings.MEDIA_ROOT) / "student_faces" / usn
+    # So I should align with that.
+    
+    STUDENTS_DIR_ACTUAL = Path(settings.MEDIA_ROOT) / "student_faces"
+    if not STUDENTS_DIR_ACTUAL.exists():
+        print(f"[WARN] {STUDENTS_DIR_ACTUAL} does not exist. Checking 'students'...")
+        STUDENTS_DIR_ACTUAL = Path(settings.MEDIA_ROOT) / "students"
 
-    if len(label_encoder.classes_) > 1:
-        # ✅ KNN classifier (robust for small-medium datasets)
-        classifier = KNeighborsClassifier(n_neighbors=3, metric="euclidean")
-        classifier.fit(X, y_encoded)
+    if not STUDENTS_DIR_ACTUAL.exists():
+        print(f"[ERROR] No student faces directory found.")
+        return
+        
+    for student_id in sorted(os.listdir(STUDENTS_DIR_ACTUAL)):
+        student_root = STUDENTS_DIR_ACTUAL / student_id
+        if not student_root.is_dir(): continue
 
-        with open(CLF_PATH, "wb") as f:
-            pickle.dump(classifier, f)
+        print(f"Processing {student_id}...")
+        embeddings = []
+        
+        folders_to_scan = [student_root / "original", student_root / "augmented"]
+        
+        for folder in folders_to_scan:
+            if not folder.exists(): continue
+            
+            for img_file in folder.glob("*.*"):
+                if img_file.suffix.lower() not in ['.jpg', '.jpeg', '.png']: continue
+                
+                try:
+                    # Read
+                    img = cv2.imread(str(img_file))
+                    if img is None: continue
+                    
+                    # 1. Try to detect and align
+                    faces = detector.detect(img)
+                    
+                    aligned_face = None
+                    if faces:
+                        # Best face
+                        face = sorted(faces, key=lambda x: (x['bbox'][2]-x['bbox'][0]) * (x['bbox'][3]-x['bbox'][1]))[-1]
+                        if len(face['kps']) == 5:
+                            aligned_face = detector.align_face(img, face['kps'])
+                    
+                    # 2. Fallback
+                    if aligned_face is None:
+                        aligned_face = cv2.resize(img, (112, 112))
+                        
+                    # Get embedding
+                    emb = recognizer.get_embedding(aligned_face)
+                    if emb is not None:
+                        embeddings.append(emb)
+                        
+                except Exception as e:
+                    print(f"Error processing {img_file}: {e}")
 
-        print(f"[INFO] ✅ Rebuild complete → {len(label_encoder.classes_)} students, {len(X)} embeddings saved.")
+        if embeddings:
+            # Calculate mean embedding
+            # Stack: (N, 512)
+            emb_stack = np.stack(embeddings)
+            mean_emb = np.mean(emb_stack, axis=0)
+            
+            # Re-normalize
+            norm = np.linalg.norm(mean_emb)
+            if norm > 0:
+                mean_emb = mean_emb / norm
+                
+            student_embeddings[student_id] = mean_emb
+            print(f"  -> {student_id}: {len(embeddings)} images used. Mean embedding generated.")
+        else:
+            print(f"  -> {student_id}: No valid embeddings found.")
+
+    # Save to disk
+    if student_embeddings:
+        with open(EMB_PKL_PATH, "wb") as f:
+            pickle.dump(student_embeddings, f)
+        print(f"[SUCCESS] Saved {len(student_embeddings)} student embeddings to {EMB_PKL_PATH}")
     else:
-        if os.path.exists(CLF_PATH):
-            os.remove(CLF_PATH)
-        print("[WARN] Only one class found → classifier not trained.")
+        print("[WARN] No embeddings generated.")
 
-# -------------------
-# Entrypoint
-# -------------------
 if __name__ == "__main__":
     rebuild_embeddings()

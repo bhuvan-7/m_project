@@ -34,6 +34,7 @@ const Login = () => {
   }, []);
 
   // Login Handler (Preserved Logic)
+  // Login Handler (Preserved Logic)
   const handleSubmit = async (e) => {
     e.preventDefault();
     setLoading(true);
@@ -45,24 +46,40 @@ const Login = () => {
         password,
       });
 
-      localStorage.setItem("access_token", response.data.access);
-      localStorage.setItem("refresh_token", response.data.refresh);
-
+      // Get user info to verify role BEFORE finalizing login state
+      const token = response.data.access;
       const userResponse = await axios.get(
         "http://127.0.0.1:8000/api/protected/",
         {
-          headers: { Authorization: `Bearer ${response.data.access} ` },
+          headers: { Authorization: `Bearer ${token}` },
         }
       );
 
       const role = userResponse.data.role; // Backend role
+
+      // 🔒 Strict Role Enforcement
+      if (view === "faculty" && role !== "faculty") {
+        throw new Error("Access RESTRICTED to Faculty members only.");
+      }
+      if (view === "student" && role !== "student") {
+        throw new Error("Access RESTRICTED to Students only.");
+      }
+
+      // ✅ Login Successful & Role Verified
+      localStorage.setItem("access_token", token);
+      localStorage.setItem("refresh_token", response.data.refresh);
 
       if (role === "faculty") navigate("/faculty");
       else navigate("/student");
 
     } catch (error) {
       console.error(error.response?.data || error.message);
-      setError("Login failed. Please check your credentials.");
+      localStorage.removeItem("access_token");
+      localStorage.removeItem("refresh_token");
+
+      // Extract nice error message
+      const msg = error.response?.data?.detail || error.message || "Login failed.";
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -92,42 +109,45 @@ const Login = () => {
       <div className="absolute inset-0 bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 z-0" />
 
       {/* --- HUD LAYOUT ELEMENTS --- */}
+      {view === "initial" && (
+        <>
+          {/* Top Left - System Status */}
+          <div className="absolute top-8 left-8 z-20 hidden md:block opacity-70">
+            <div className="flex items-center gap-3 text-cyan-500 mb-2 font-mono text-xs tracking-widest">
+              <Activity size={16} className="animate-pulse" />
+              <span>SYSTEM_STATUS: ONLINE</span>
+            </div>
+            <div className="h-[1px] w-32 bg-gradient-to-r from-cyan-500/50 to-transparent"></div>
+            <div className="mt-1 text-[10px] text-cyan-400/50 font-mono">
+              <div>LAT: 12.9716° N</div>
+              <div>LNG: 77.5946° E</div>
+              <div>SERVER: RUNNING</div>
+            </div>
+          </div>
 
-      {/* Top Left - System Status */}
-      <div className="absolute top-8 left-8 z-20 hidden md:block opacity-70">
-        <div className="flex items-center gap-3 text-cyan-500 mb-2 font-mono text-xs tracking-widest">
-          <Activity size={16} className="animate-pulse" />
-          <span>SYSTEM_STATUS: ONLINE</span>
-        </div>
-        <div className="h-[1px] w-32 bg-gradient-to-r from-cyan-500/50 to-transparent"></div>
-        <div className="mt-1 text-[10px] text-cyan-400/50 font-mono">
-          <div>LAT: 12.9716° N</div>
-          <div>LNG: 77.5946° E</div>
-          <div>SERVER: RUNNING</div>
-        </div>
-      </div>
+          {/* Top Right - Network & Time */}
+          <div className="absolute top-8 right-8 z-20 hidden md:block opacity-70 text-right">
+            <div className="flex items-center justify-end gap-3 text-cyan-500 mb-2 font-mono text-xs tracking-widest">
+              <span>SECURE_CONNECTION</span>
+              <Wifi size={16} />
+            </div>
+            <div className="h-[1px] w-32 ml-auto bg-gradient-to-l from-cyan-500/50 to-transparent"></div>
+            <div className="mt-1 text-[10px] text-cyan-400/50 font-mono">
+              <div className="text-lg font-bold text-cyan-100/80">{currentTime}</div>
+              <div>IP: 192.168.1.X</div>
+            </div>
+          </div>
 
-      {/* Top Right - Network & Time */}
-      <div className="absolute top-8 right-8 z-20 hidden md:block opacity-70 text-right">
-        <div className="flex items-center justify-end gap-3 text-cyan-500 mb-2 font-mono text-xs tracking-widest">
-          <span>SECURE_CONNECTION</span>
-          <Wifi size={16} />
-        </div>
-        <div className="h-[1px] w-32 ml-auto bg-gradient-to-l from-cyan-500/50 to-transparent"></div>
-        <div className="mt-1 text-[10px] text-cyan-400/50 font-mono">
-          <div className="text-lg font-bold text-cyan-100/80">{currentTime}</div>
-          <div>IP: 192.168.1.X</div>
-        </div>
-      </div>
-
-      {/* Bottom Left - Decorative Data Stream */}
-      <div className="absolute bottom-8 left-8 z-20 hidden lg:block opacity-30 pointer-events-none select-none">
-        <div className="font-mono text-[10px] text-cyan-500/50 leading-tight">
-          {Array.from({ length: 12 }).map((_, i) => (
-            <div key={i}>{Math.random().toString(16).substring(2, 14).toUpperCase()}</div>
-          ))}
-        </div>
-      </div>
+          {/* Bottom Left - Decorative Data Stream */}
+          <div className="absolute bottom-8 left-8 z-20 hidden lg:block opacity-30 pointer-events-none select-none">
+            <div className="font-mono text-[10px] text-cyan-500/50 leading-tight">
+              {Array.from({ length: 12 }).map((_, i) => (
+                <div key={i}>{Math.random().toString(16).substring(2, 14).toUpperCase()}</div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
 
       {/* Bottom Right - Footer Info */}
       <div className="absolute bottom-8 right-8 z-20 hidden md:block opacity-70 text-right">
