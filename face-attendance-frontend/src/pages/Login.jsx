@@ -1,6 +1,6 @@
 // src/pages/Login.jsx
 import React, { useState, useCallback, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import axios from "axios";
 import { User, Lock, AlertCircle, Loader2, ArrowLeft, ShieldCheck, GraduationCap, BarChart3, Users, FileText, CalendarCheck, Bot, Cpu, Globe, Wifi, Activity } from "lucide-react";
 import Particles from "react-tsparticles";
@@ -456,6 +456,11 @@ const Login = () => {
                               placeholder="Enter your password"
                               required
                             />
+                          </div>
+                          <div className="flex justify-end mt-2">
+                            <Link to="/forgot-password" className="text-xs text-blue-400 hover:text-blue-300 transition-colors hover:underline">
+                              Forgot Password?
+                            </Link>
                           </div>
                         </div>
 

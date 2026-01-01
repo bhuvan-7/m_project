@@ -54,3 +54,17 @@ class Attendance(models.Model):
     def __str__(self):
         return f"{self.student.usn} - {self.date} - {self.period} - {self.status}"
 
+
+class PasswordResetOTP(models.Model):
+    email = models.EmailField()
+    otp = models.CharField(max_length=6)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    def is_valid(self):
+        from django.utils import timezone
+        return timezone.now() < self.expires_at
+
+    def __str__(self):
+        return f"OTP for {self.email} ({self.otp})"
+

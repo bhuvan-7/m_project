@@ -860,3 +860,113 @@ def faculty_attendance_records(request):
         "available_periods": all_periods,
         "recent_dates": [str(d) for d in all_dates]
     })
+
+
+# =========================
+# Forgot Password (OTP)
+# =========================
+import random
+from django.core.mail import send_mail
+from django.utils import timezone
+from .models import PasswordResetOTP
+
+@api_view(["POST"])
+@permission_classes([]) # Public endpoint
+def send_otp(request):
+    """
+    1. Check if email exists in Student records.
+    2. Generate OTP.
+    3. Send Email.
+    """
+    email = request.data.get("email", "").strip().lower()
+    if not email:
+        return Response({"error": "Email is required"}, status=400)
+
+    # Check if student exists
+    if not Student.objects.filter(email=email).exists():
+        return Response({"error": "No student found with this email."}, status=404)
+
+    # Generate OTP
+    otp = f"{random.randint(100000, 999999)}"
+    
+    # Save to DB (Delete old OTPs for this email first)
+    PasswordResetOTP.objects.filter(email=email).delete()
+    
+    PasswordResetOTP.objects.create(
+        email=email,
+        otp=otp,
+        expires_at=timezone.now() + timezone.timedelta(minutes=10) # 10 min validity
+    )
+
+    # Send Email
+    try:
+        send_mail(
+            subject="Password Reset OTP - Smart Attendance System",
+            message=f"Your OTP for password reset is: {otp}\n\nIt expires in 10 minutes.",
+            from_email=settings.EMAIL_HOST_USER,
+            recipient_list=[email],
+            fail_silently=False,
+        )
+        return Response({"message": "OTP sent to your email."})
+    except Exception as e:
+        logger.error(f"Email send failed: {e}")
+        return Response({"error": "Failed to send email. Check server logs."}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([])
+def verify_otp(request):
+    """
+    Verify if OTP matches and is valid.
+    """
+    email = request.data.get("email", "").strip().lower()
+    otp = request.data.get("otp", "").strip()
+
+    if not email or not otp:
+        return Response({"error": "Email and OTP required"}, status=400)
+
+    try:
+        record = PasswordResetOTP.objects.filter(email=email).latest('created_at')
+        if record.otp == otp and record.is_valid():
+            return Response({"message": "OTP Verified"})
+        else:
+            return Response({"error": "Invalid or expired OTP"}, status=400)
+    except PasswordResetOTP.DoesNotExist:
+        return Response({"error": "Invalid OTP request"}, status=400)
+
+
+@api_view(["POST"])
+@permission_classes([])
+def reset_password(request):
+    """
+    Reset password using verified OTP.
+    """
+    email = request.data.get("email", "").strip().lower()
+    otp = request.data.get("otp", "").strip()
+    new_password = request.data.get("new_password", "").strip()
+
+    if not email or not otp or not new_password:
+        return Response({"error": "Missing fields"}, status=400)
+
+    # Verify OTP again to be safe
+    try:
+        record = PasswordResetOTP.objects.filter(email=email).latest('created_at')
+        if not (record.otp == otp and record.is_valid()):
+             return Response({"error": "Invalid or expired OTP"}, status=400)
+    except PasswordResetOTP.DoesNotExist:
+        return Response({"error": "Invalid OTP request"}, status=400)
+
+    # Reset Password
+    try:
+        student = Student.objects.get(email=email)
+        user = student.user
+        user.set_password(new_password)
+        user.save()
+
+        # Clean up OTP
+        record.delete()
+
+        return Response({"message": "Password reset successfully. You can now login."})
+    except Student.DoesNotExist:
+        return Response({"error": "Student not found"}, status=404)
+

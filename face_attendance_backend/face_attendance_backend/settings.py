@@ -111,3 +111,14 @@ MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# ==========================================
+# 📧 Email Configuration (Gmail SMTP)
+# ==========================================
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_HOST = 'smtp.gmail.com'
+EMAIL_PORT = 587
+EMAIL_USE_TLS = True
+# ⚠️ REPLACE THESE WITH YOUR ACTUAL CREDENTIALS ⚠️
+EMAIL_HOST_USER = 'bhuvandinku1910@gmail.com'  
+EMAIL_HOST_PASSWORD = 'uksolwckdkvwnuqi' 

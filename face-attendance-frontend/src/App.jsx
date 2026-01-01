@@ -6,6 +6,7 @@ import Particles from 'react-tsparticles'
 import StudentDashboard from './pages/StudentDashboard'
 import FacultyDashboard from './pages/FacultyDashboard'
 import Login from './pages/Login'
+import ForgotPassword from './pages/ForgotPassword'
 
 const App = () => {
   const particlesInit = useCallback(async (engine) => {
@@ -46,6 +47,7 @@ const App = () => {
         <Router>
           <Routes>
             <Route path="/" element={<Login />} />
+            <Route path="/forgot-password" element={<ForgotPassword />} />
             <Route path="/student/*" element={<StudentDashboard />} />
             <Route path="/faculty/*" element={<FacultyDashboard />} />
           </Routes>
