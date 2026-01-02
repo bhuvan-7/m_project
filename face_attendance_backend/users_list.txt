@@ -1,0 +1,7 @@
+Bhuvan|faculty|True
+bhuvanshetty1904@gmail.com|student|False
+likhithgblikhithgb@gmail.com|student|False
+test_faculty|student|True
+test_student_registration@example.com|student|False
+aishwaryabharadwaj606@gmail.com|student|False
+spoorthi0223@gmail.com|student|False

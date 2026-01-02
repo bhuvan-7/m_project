@@ -56,9 +56,10 @@ const Login = () => {
       );
 
       const role = userResponse.data.role; // Backend role
+      const isSuperUser = userResponse.data.is_superuser; // Superuser flag
 
       // 🔒 Strict Role Enforcement
-      if (view === "faculty" && role !== "faculty") {
+      if (view === "faculty" && role !== "faculty" && !isSuperUser) {
         throw new Error("Access RESTRICTED to Faculty members only.");
       }
       if (view === "student" && role !== "student") {

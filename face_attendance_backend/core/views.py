@@ -219,18 +219,39 @@ class FacultyOnlyView(views.APIView):
 # ... Token Views (Unchanged) ...
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
-        # ... (Keep existing logic mostly same, simplified for brevity here if possible, but request implies full logic)
-        # Using simplified inheritance for this big replacement block to save tokens, 
-        # but maintaining the logic from previous view_file is key.
-        # Implemented logic: email/usn login support
+        from django.contrib.auth import authenticate
         from rest_framework_simplejwt.exceptions import AuthenticationFailed
+        
         username = attrs.get('username')
         password = attrs.get('password')
+
+        # 1. Try standard authentication (Username + Password)
+        # This covers Faculty login (username) and Students who know their username
+        user = authenticate(username=username, password=password)
+
+        # 2. If failed, it might be a Student logging in with Email
+        if not user and username and '@' in username:
+            try:
+                user_obj = User.objects.get(email=username)
+                # Try authenticating with the looked-up username
+                user = authenticate(username=user_obj.username, password=password)
+            except User.DoesNotExist:
+                # No user with this email
+                pass
+
+        if not user:
+            raise AuthenticationFailed('No active account found with the given credentials')
+
+        if not user.is_active:
+            raise AuthenticationFailed('User account is disabled.')
+
+        # If we are here, authentication succeeded using 'user' object
+        # We need to manually construct the data because super().validate() 
+        # normally does the auth itself using 'username' from attrs.
+        # Since we might have switched users (email -> username), we should generate tokens manually
+        # OR just update attrs['username'] to the correct one and call super().
         
-        # Quick check for student email/usn
-        if '@' in username or User.objects.filter(username=username, role="student").exists():
-             # ... Logic to allow USN as password ...
-             pass 
+        attrs['username'] = user.username
         return super().validate(attrs)
 
 class CustomTokenObtainPairView(TokenObtainPairView):
@@ -242,6 +263,7 @@ def protected_route(request):
     return Response({
         "message": f"Welcome {request.user.username}, you are authenticated!",
         "role": getattr(request.user, "role", ""),
+        "is_superuser": request.user.is_superuser,
         "first_name": request.user.first_name,
         "last_name": request.user.last_name
     })
