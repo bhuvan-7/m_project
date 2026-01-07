@@ -36,7 +36,7 @@ def augment_images(original_folder, augmented_folder, num_augmented=50, prefix="
             continue
         img_path = os.path.join(original_folder, filename)
         img = Image.open(img_path).convert('RGB')
-        img = img.resize((160, 160))  # Match FaceNet input size
+        img = img.resize((112, 112))  # Match ArcFace input size
         img_array = np.array(img)
         images.append(img_array)
 

@@ -1,209 +1,217 @@
+
 import os
 import cv2
 import numpy as np
 import onnxruntime
-from django.conf import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 class SCRFDHandler:
-    """
-    Simplified SCRFD (det_10g.onnx) Handler using ONNX Runtime.
-    Detects faces and returns 5 landmarks for alignment.
-    """
     def __init__(self, model_path=None):
         if model_path is None:
-            model_path = os.path.join(settings.BASE_DIR, "models", "det_10g.onnx")
+            # Default path
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            model_path = os.path.join(base_dir, 'core', 'models', 'det_10g.onnx')
             
-        self.model_path = model_path
-        if not os.path.exists(self.model_path):
-            raise FileNotFoundError(f"SCRFD model not found at {self.model_path}")
-            
-        self.session = onnxruntime.InferenceSession(self.model_path, providers=['CPUExecutionProvider'])
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"SCRFD model not found at {model_path}")
+
+        self.session = onnxruntime.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+        self.input_name = self.session.get_inputs()[0].name
         
+        # Anchors and Strides for 640x640 (default) or dynamic
+        # Helper values
         self.center_cache = {}
-        self.input_size = (640, 640) # Standard input size for this model config
-        self.conf_thresh = 0.5
         self.nms_thresh = 0.4
-        
-        # SCRFD strides usually 8, 16, 32
-        self.strides = [8, 16, 32]
-        self.fmc = 3 # points per stride anchor usually
+        self.conf_thresh = 0.3 # Lower threshold for Raw input
 
     def preprocess(self, img):
-        """Resize and pad to 640x640, return blob and ratio"""
+        """
+        Resize to 640x640 and normalize.
+        """
+        # Resize to 640x640 with padding (letterbox)
+        target_size = (640, 640)
         h, w = img.shape[:2]
-        scale = 1.0
-        # If we just resize directly it's easier, but keep aspect ratio is better
-        # For simplicity in this "production" request without complex pipelines, 
-        # let's resize to 640x640 directly but noted ratio for restoration.
-        # Ideally we use letterbox.
+        scale = min(target_size[0] / h, target_size[1] / w)
+        nw, nh = int(w * scale), int(h * scale)
         
-        # Simple resize for now to verify pipeline
-        blob = cv2.resize(img, self.input_size)
-        blob = cv2.cvtColor(blob, cv2.COLOR_BGR2RGB)
-        blob = np.transpose(blob, (2, 0, 1)) # CHW
-        blob = np.expand_dims(blob, axis=0).astype(np.float32)
-        return blob, (w, h)
+        resized = cv2.resize(img, (nw, nh))
+        
+        # Pad to 640x640
+        det_img = np.zeros((target_size[0], target_size[1], 3), dtype=np.uint8)
+        det_img[:nh, :nw] = resized
+        
+        # Formatting for ONNX
+        # Raw input (0-255) as validated in debugging
+        blob = cv2.dnn.blobFromImage(det_img, 1.0, target_size, (0, 0, 0), swapRB=True, crop=False)
+        return blob, scale, nw, nh
 
     def detect(self, img):
-        """
-        Returns list of faces.
-        Each face: dict(bbox=[x1,y1,x2,y2], kps=[[x,y],...], score=float)
-        """
-        blob, (orig_w, orig_h) = self.preprocess(img)
+        blob, scale, nw, nh = self.preprocess(img)
         
-        # Inference
-        inputs = {self.session.get_inputs()[0].name: blob}
-        outs = self.session.run(None, inputs)
+        outs = self.session.run(None, {self.input_name: blob})
         
-        # Outs usually: 
-        # [score_8, score_16, score_32, bbox_8, bbox_16, bbox_32, kps_8, kps_16, kps_32]
-        # or simplified. Let's assume standard SCRFD output order.
-        # Order varies by export. We typically rely on output names or shape matching.
-        
-        # Quick check on shapes to identify strided outputs
-        # scores: 1x2x80x80, 1x2x40x40, 1x2x20x20 (for 640 input)
-        # bboxes: 1x4x80x80 ...
-        # kps:    1x10x80x80 ...
-        
-        scores_list, bboxes_list, kps_list = [], [], []
-        
-        for out in outs:
-            if out.ndim != 3 and out.ndim != 4: continue # ignore
-            # remove batch dim
-            if out.ndim == 4: out = out[0] # C x H x W
-            
-            h, w = out.shape[1], out.shape[2]
-            stride = 640 // h
-            
-            if out.shape[0] == 1: # score (some exports)
-                scores_list.append((stride, out))
-            elif out.shape[0] == 2: # score (fmc=1? usually 2 is bg/fg or just fg?) - SCRFD usually 1 score map
-                 scores_list.append((stride, out))   
-            elif out.shape[0] == 4: # bbox
-                bboxes_list.append((stride, out))
-            elif out.shape[0] == 10: # kps
-                kps_list.append((stride, out))
-        
-        # Post process
         proposals = []
         
-        # Sort by stride
-        # Assuming we matched them correctly. If ambiguous, this simple logic might fail.
-        # But generic SCRFD has standard shapes.
+        # Post-process
+        # outs structure depends on model export. 
+        # Typically: stride 8 (score, bbox, kps), stride 16, stride 32
+        # BUT det_10g.onnx layout is tricky.
         
-        for stride, score_map in scores_list:
-            # Find matching bbox and kps maps
-            bbox_map = next((x for s, x in bboxes_list if s == stride), None)
-            kps_map  = next((x for s, x in kps_list if s == stride), None)
+        # Based on previous debugging:
+        # We need to handle Flattened outputs and PLANAR layout.
+        
+        # Let's map outputs by stride based on shapes
+        # 12800 rows -> stride 8 (640*640 / 8*8 / 1 * 2 anchors = 12800) -- Wait, standard is 2 anchors?
+        # Check shapes:
+        # (12800, 1) -> Score
+        # (12800, 4) -> BBox
+        # (12800, 10) -> KPS
+        
+        stride_map = {}
+        
+        for out in outs:
+            rows = out.shape[0]
+            cols = out.shape[1]
             
-            if bbox_map is None: continue
+            # Determine Stride
+            if rows == 12800: s = 8; hw=6400
+            elif rows == 3200: s = 16; hw=1600
+            elif rows == 800: s = 32; hw=400
+            else: continue
             
-            # Simple thresholding
-            # score_map is likely 1xHxW or 2xHxW. If 2, take index 1 (fg)?? Or index 0?
-            # Usually index 0.
-            if score_map.shape[0] == 1:
-                scores = score_map[0]
-            else:
-                 # If 2 channels, typically [bg_score, fg_score] or similar
-                 scores = score_map[0] # Often just 1 determines "face-ness" - need to verify export
+            # Determine Type
+            if cols == 1: type_ = 'score'
+            elif cols == 4: type_ = 'bbox'
+            elif cols == 10: type_ = 'kps'
+            else: continue
             
-            indices = np.where(scores > self.conf_thresh)
+            # Fix Planar Layout for BBox and KPS
+            # If shape is (2*HW, C), it might be interleaved or planar.
+            # Debugging showed Planar-ish behavior.
+            # Let's try standard reshape assuming (Anchor, Grid) vs (Grid, Anchor) mismatch.
             
-            # Grid generation
-            rows, cols = indices
-            if len(rows) == 0: continue
+            # This logic was:
+            # Reconstruct (2, HW, C) -> Transpose to (HW, 2, C) -> Flatten
+            if type_ in ['bbox', 'kps']:
+                try:
+                    # View as Planar (Anchor-Major)
+                    # out shape (12800, 4) -> (2, 6400, 4)
+                    # We want (6400, 2, 4) -> (12800, 4)
+                    planar = out.reshape(2, hw, cols)
+                    interleaved = planar.transpose(1, 0, 2)
+                    out = interleaved.reshape(-1, cols)
+                except:
+                    pass
             
-            for r, c in zip(rows, cols):
-                score = scores[r, c]
+            if s not in stride_map: stride_map[s] = {}
+            stride_map[s][type_] = out
+
+        # Generate proposals
+        for stride, data in stride_map.items():
+            if 'score' not in data or 'bbox' not in data: continue
+            
+            scores = data['score']
+            bboxes = data['bbox']
+            kpss = data.get('kps', None)
+            
+            # Filter by confidence
+            idxs = np.where(scores > self.conf_thresh)[0]
+            
+            for idx in idxs:
+                score = float(scores[idx])
                 
-                # Anchor point
-                anchor_y = r * stride
-                anchor_x = c * stride
+                # Recover grid position
+                # idx maps to (h, w, anchor_idx)
+                # We flattened as (H*W, A) -> idx = (h*W + w)*A + a
+                # Wait, we transposed to (HW, A). 
+                # So idx // 2 = grid_idx. idx % 2 = anchor_idx.
                 
-                # Decode bbox (distance from anchor)
-                # SCRFD bbox pred: l, t, r, b
-                b = bbox_map[:, r, c] # 4 values
-                x1 = anchor_x - b[0] * stride
-                y1 = anchor_y - b[1] * stride
-                x2 = anchor_x + b[2] * stride
-                y2 = anchor_y + b[3] * stride
+                grid_idx = idx // 2
+                row = grid_idx // (640 // stride)
+                col = grid_idx % (640 // stride)
                 
-                # Decode kps
+                # Anchor center
+                # Fix: Add stride // 2 offset
+                anchor_x = col * stride + (stride // 2)
+                anchor_y = row * stride + (stride // 2)
+                
+                # Decode Box (l, t, r, b distance from anchor)
+                bbox_pred = bboxes[idx]
+                x1 = anchor_x - bbox_pred[0] * stride
+                y1 = anchor_y - bbox_pred[1] * stride
+                x2 = anchor_x + bbox_pred[2] * stride
+                y2 = anchor_y + bbox_pred[3] * stride
+                
+                # Decode KPS
                 kps = []
-                if kps_map is not None:
-                     k = kps_map[:, r, c] # 10 values (5 points)
-                     for i in range(0, 10, 2):
-                         kx = anchor_x + k[i] * stride
-                         ky = anchor_y + k[i+1] * stride
-                         kps.append([kx, ky])
+                if kpss is not None:
+                    kps_pred = kpss[idx]
+                    for k in range(5):
+                        kx = anchor_x + kps_pred[2*k] * stride
+                        ky = anchor_y + kps_pred[2*k+1] * stride
+                        kps.append([kx, ky])
+                
+                # Map back to original image
+                # Remove pad
+                x1 = x1 / scale
+                y1 = y1 / scale
+                x2 = x2 / scale
+                y2 = y2 / scale
+                
+                final_kps = []
+                for kp in kps:
+                    final_kps.append([kp[0] / scale, kp[1] / scale])
                 
                 proposals.append({
-                     'score': float(score),
-                     'bbox': [x1, y1, x2, y2],
-                     'kps': kps
+                    'bbox': [x1, y1, x2, y2],
+                    'score': score,
+                    'kps': final_kps
                 })
-                
-        # Non-Max Suppression (simple)
-        proposals.sort(key=lambda x: x['score'], reverse=True)
-        kept = []
-        for p in proposals:
-            box = p['bbox']
-            ok = True
-            for k in kept:
-                # IoU check
-                kbox = k['bbox']
-                # Area
-                wa = max(0, min(box[2], kbox[2]) - max(box[0], kbox[0]))
-                ha = max(0, min(box[3], kbox[3]) - max(box[1], kbox[1]))
-                inter = wa * ha
-                area1 = (box[2]-box[0]) * (box[3]-box[1])
-                area2 = (kbox[2]-kbox[0]) * (kbox[3]-kbox[1])
-                iou = inter / (area1 + area2 - inter + 1e-6)
-                if iou > self.nms_thresh:
-                    ok = False
-                    break
-            if ok:
-                kept.append(p)
-                
-        # Rescale coords back to original image
-        sx = orig_w / self.input_size[0]
-        sy = orig_h / self.input_size[1]
         
-        final_faces = []
-        for p in kept:
-            b = p['bbox']
-            b[0] *= sx; b[2] *= sx
-            b[1] *= sy; b[3] *= sy
+        # NMS
+        proposals.sort(key=lambda x: x['score'], reverse=True)
+        keep = []
+        while len(proposals) > 0:
+            best = proposals.pop(0)
+            keep.append(best)
             
-            k = p['kps']
-            k_scaled = [[pt[0]*sx, pt[1]*sy] for pt in k]
+            # IoU
+            proposals = [p for p in proposals if self.iou(best['bbox'], p['bbox']) < self.nms_thresh]
             
-            final_faces.append({
-                'bbox': [max(0, b[0]), max(0, b[1]), min(orig_w, b[2]), min(orig_h, b[3])],
-                'kps': np.array(k_scaled),
-                'score': p['score']
-            })
-            
-        return final_faces
+        return keep
+
+    def iou(self, b1, b2):
+        xx1 = max(b1[0], b2[0])
+        yy1 = max(b1[1], b2[1])
+        xx2 = min(b1[2], b2[2])
+        yy2 = min(b1[3], b2[3])
+        
+        w = max(0, xx2 - xx1)
+        h = max(0, yy2 - yy1)
+        inter = w * h
+        
+        area1 = (b1[2]-b1[0]) * (b1[3]-b1[1])
+        area2 = (b2[2]-b2[0]) * (b2[3]-b2[1])
+        
+        return inter / (area1 + area2 - inter + 1e-6)
 
     def align_face(self, img, kps):
-        """
-        Refence facial points (standard 112x112 ArcFace crop):
-        left_eye, right_eye, nose, left_mouth, right_mouth
-        """
-        REFERENCE_FACIAL_POINTS = np.array([
-            [38.2946, 51.6963],
-            [73.5318, 51.6963],
-            [56.0252, 71.7366],
-            [41.5493, 92.3655],
-            [70.7299, 92.3655]
-        ], dtype=np.float32) # Standard ArcFace 112x112 layout
+        # Standard ArcFace Alignment (Umeyama)
+        dst = np.array([
+            [30.2946, 51.6963],
+            [65.5318, 51.6963],
+            [48.0252, 71.7366],
+            [33.5493, 92.3655],
+            [62.7299, 92.3655]], dtype=np.float32)
         
-        # Estimate transform
-        st = cv2.estimateAffinePartial2D(np.array(kps), REFERENCE_FACIAL_POINTS)[0]
-        if st is None:
-            # Fallback (simple crop)
-            return None 
-            
-        aligned = cv2.warpAffine(img, st, (112, 112))
-        return aligned
+        if len(kps) != 5: return None
+        src = np.array(kps, dtype=np.float32)
+        
+        # If image is 112x112, scale dst
+        # Default dst is for 112x112
+        
+        M, _ = cv2.estimateAffinePartial2D(src, dst)
+        warped = cv2.warpAffine(img, M, (112, 112))
+        return warped

@@ -19,8 +19,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "face_attendance_backend.setting
 django.setup()
 
 from django.conf import settings
-from core.face_detector import SCRFDHandler
-from core.arcface_handler import ArcFaceHandler
+from core.face_analyzer import get_analyzer
 
 # -------------------
 # Paths
@@ -38,10 +37,9 @@ def rebuild_embeddings():
         print(f"[ERROR] Students folder not found: {STUDENTS_DIR}")
         return
 
-    # Initialize models
+    # Initialize analyzer
     try:
-        detector = SCRFDHandler()
-        recognizer = ArcFaceHandler()
+        analyzer = get_analyzer()
     except Exception as e:
         print(f"[ERROR] Failed to load models: {e}")
         return
@@ -50,6 +48,7 @@ def rebuild_embeddings():
     student_embeddings = {}
 
     print(f"[INFO] Scanning {STUDENTS_DIR}...")
+    print(f"[INFO] This will REBUILD all embeddings from scratch.")
 
     # Walk through student folders
     if not STUDENTS_DIR.exists():
@@ -62,13 +61,9 @@ def rebuild_embeddings():
     # checking views.py line 95: base_dir = Path(settings.MEDIA_ROOT) / "student_faces" / usn
     # So I should align with that.
     
-    STUDENTS_DIR_ACTUAL = Path(settings.MEDIA_ROOT) / "student_faces"
+    STUDENTS_DIR_ACTUAL = STUDENTS_DIR
     if not STUDENTS_DIR_ACTUAL.exists():
-        print(f"[WARN] {STUDENTS_DIR_ACTUAL} does not exist. Checking 'students'...")
-        STUDENTS_DIR_ACTUAL = Path(settings.MEDIA_ROOT) / "students"
-
-    if not STUDENTS_DIR_ACTUAL.exists():
-        print(f"[ERROR] No student faces directory found.")
+        print(f"[ERROR] No student faces directory found: {STUDENTS_DIR_ACTUAL}")
         return
         
     for student_id in sorted(os.listdir(STUDENTS_DIR_ACTUAL)):
@@ -91,25 +86,20 @@ def rebuild_embeddings():
                     img = cv2.imread(str(img_file))
                     if img is None: continue
                     
-                    # 1. Try to detect and align
-                    faces = detector.detect(img)
-                    
-                    aligned_face = None
-                    if faces:
-                        # Best face
-                        face = sorted(faces, key=lambda x: (x['bbox'][2]-x['bbox'][0]) * (x['bbox'][3]-x['bbox'][1]))[-1]
-                        if len(face['kps']) == 5:
-                            aligned_face = detector.align_face(img, face['kps'])
-                    
-                    # 2. Fallback
-                    if aligned_face is None:
-                        aligned_face = cv2.resize(img, (112, 112))
+                    # Similar logic to generate_embeddings
+                    if img.shape[0] == 112 and img.shape[1] == 112:
+                        blob = cv2.dnn.blobFromImage(img, 1.0/127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)
+                        net_out = analyzer.rec_session.run([analyzer.output_name], {analyzer.input_name: blob})[0]
+                        emb = net_out[0]
                         
-                    # Get embedding
-                    emb = recognizer.get_embedding(aligned_face)
-                    if emb is not None:
+                        from sklearn.preprocessing import normalize
+                        emb = normalize(emb.reshape(1, -1))[0]
                         embeddings.append(emb)
-                        
+                    else:
+                        results = analyzer.get(img)
+                        if results:
+                            embeddings.append(results[0].embedding)
+                            
                 except Exception as e:
                     print(f"Error processing {img_file}: {e}")
 

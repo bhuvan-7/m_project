@@ -5,7 +5,6 @@ import pickle
 import numpy as np
 from io import BytesIO
 from PIL import Image
-from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
@@ -14,7 +13,7 @@ from django.contrib.auth import get_user_model
 from rest_framework.decorators import (
     api_view, permission_classes, parser_classes, authentication_classes
 )
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 from rest_framework import status, views
@@ -28,109 +27,148 @@ from core.permissions import IsStudent, IsFaculty
 # === Models ===
 from .models import Student, Attendance, AttendanceSession
 
-# === Extra libs ===
+# === Extra libs for recognition / sheets ===
 import cv2
 from datetime import date, datetime
 from django.http import JsonResponse
+from django.core.cache import cache
+from django.core.mail import send_mail
 
-# === ONNX Handlers ===
-from core.face_detector import SCRFDHandler
-from core.arcface_handler import ArcFaceHandler
+# Google Sheets
+from googleapiclient.discovery import build
+from google.oauth2.service_account import Credentials
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
-# =========================
-# Global Model Instances
-# =========================
-_detector = None
-_recognizer = None
-_embeddings_cache = None # Dictionary { "USN": [embedding1, embedding2, ...] } or simplified { "USN": mean_embedding }
+# ArcFace (ONNX) is used instead of FaceNet
 
-# === Constants for Recognition ===
-COSINE_THRESHOLD = 0.40  # Open-set unknown threshold (Strict) 
-# Note: For ArcFace, 0.4 is quite strict. Standard is ~0.6-0.8 depending on normalization.
-# User requested 0.4 specifically. Since we use mean embeddings, 0.4 might be okay but could be tight. 
-# We'll use 0.4 as requested first.
-
-def get_models():
-    """Lazy load ONNX models."""
-    global _detector, _recognizer
-    if _detector is None:
-        try:
-            _detector = SCRFDHandler()
-        except Exception as e:
-            logger.error(f"Failed to load standard SCRFD: {e}. Checking backup.")
-            # Fallback check? No, user provided det_10g.onnx
-            pass
-            
-    if _recognizer is None:
-        _recognizer = ArcFaceHandler()
-    return _detector, _recognizer
-
-def get_stored_embeddings():
-    """Load stored student embeddings from disk."""
-    global _embeddings_cache
-    if _embeddings_cache is None:
-        path = Path(settings.MEDIA_ROOT) / "embeddings" / "embeddings.pkl"
-        if path.exists():
-            with open(path, "rb") as f:
-                _embeddings_cache = pickle.load(f)
-        else:
-            _embeddings_cache = {}
-    return _embeddings_cache
-
-def reload_embeddings():
-    """Force reload embeddings from disk."""
-    global _embeddings_cache
-    _embeddings_cache = None
-    return get_stored_embeddings()
 
 # =========================
-# Helpers
+# Helpers (files/folders)
 # =========================
 import shutil
+import os
+from django.conf import settings
 
 def _ensure_student_folder(usn: str):
-    base_dir = Path(settings.MEDIA_ROOT) / "student_faces" / usn
-    original_dir = base_dir / "original"
-    augmented_dir = base_dir / "augmented"
+    base_dir = os.path.join(settings.MEDIA_ROOT, "student_faces", usn)
+    original_dir = os.path.join(base_dir, "original")
+    augmented_dir = os.path.join(base_dir, "augmented")
 
-    # Clean start
-    if original_dir.exists(): shutil.rmtree(original_dir)
-    if augmented_dir.exists(): shutil.rmtree(augmented_dir)
+    # 🔥 Delete old folders if they exist
+    if os.path.exists(original_dir):
+        shutil.rmtree(original_dir)
+    if os.path.exists(augmented_dir):
+        shutil.rmtree(augmented_dir)
 
-    original_dir.mkdir(parents=True, exist_ok=True)
-    augmented_dir.mkdir(parents=True, exist_ok=True)
+    os.makedirs(original_dir, exist_ok=True)
+    os.makedirs(augmented_dir, exist_ok=True)
 
-    return str(original_dir), str(augmented_dir)
+    return original_dir, augmented_dir
 
-def _decode_base64_to_cv2(b64_string):
-    """Convert base64 -> cv2 BGR image."""
+
+def _save_base64_image(b64string: str, path: str):
+    # Accepts "data:image/jpeg;base64,AAAA..." OR raw base64 "AAAA..."
+    b64data = b64string.split(",", 1)[1] if "," in b64string else b64string
+    img_bytes = base64.b64decode(b64data)
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    img.save(path, format="JPEG", quality=95)
+    return path
+
+import os
+import cv2
+from django.conf import settings
+from .models import Student
+from .utils import _save_base64_image, _decode_base64_to_cv2
+from .folders import _ensure_student_folder
+
+# Use DeepFace for alignment/background removal during registration
+from .deepface_handler import get_deepface_handler
+_deepface = get_deepface_handler()
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def send_otp(request):
+    """Send a 6-digit OTP to the user's email for password reset."""
+    email = request.data.get("email")
+    if not email:
+        return Response({"error": "Email required"}, status=400)
     try:
-        if "," in b64_string:
-            b64_string = b64_string.split(",")[1]
-        imgdata = base64.b64decode(b64_string)
-        nparr = np.frombuffer(imgdata, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        return img
-    except Exception as e:
-        logger.error(f"Base64 decode error: {e}")
-        return None
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            return Response({"error": "No user with that email"}, status=404)
 
-# =========================
-# Image Processing Logic
-# =========================
+        import random
+        code = f"{random.randint(0, 999999):06d}"
+        cache_key = f"pwd_reset_code_{email}"
+        cache.set(cache_key, code, timeout=300)  # 5 minutes
+
+        # Try send email if configured; otherwise log
+        subject = "Your password reset OTP"
+        message = f"Your OTP is: {code}. It is valid for 5 minutes."
+        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None)
+        try:
+            if from_email:
+                send_mail(subject, message, from_email, [email], fail_silently=False)
+            else:
+                logger.info("OTP for %s: %s", email, code)
+        except Exception as e:
+            logger.warning(f"Failed to send OTP email: {e}")
+
+        return Response({"message": "OTP sent"})
+    except Exception as e:
+        logger.exception("send_otp failed")
+        return Response({"error": str(e)}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def verify_otp(request):
+    email = request.data.get("email")
+    otp = request.data.get("otp")
+    if not email or not otp:
+        return Response({"error": "Email and otp required"}, status=400)
+    cache_key = f"pwd_reset_code_{email}"
+    stored = cache.get(cache_key)
+    if stored is None:
+        return Response({"error": "OTP expired or not found"}, status=400)
+    if str(stored) != str(otp).zfill(6):
+        return Response({"error": "Invalid OTP"}, status=400)
+    # mark verified
+    cache.set(f"pwd_reset_verified_{email}", True, timeout=300)
+    cache.delete(cache_key)
+    return Response({"message": "OTP verified"})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def reset_password(request):
+    email = request.data.get("email")
+    new_password = request.data.get("new_password")
+    if not email or not new_password:
+        return Response({"error": "Email and new_password required"}, status=400)
+    verified = cache.get(f"pwd_reset_verified_{email}")
+    if not verified:
+        return Response({"error": "OTP not verified"}, status=400)
+    user = User.objects.filter(email__iexact=email).first()
+    if not user:
+        return Response({"error": "User not found"}, status=404)
+    try:
+        user.set_password(new_password)
+        user.save()
+        cache.delete(f"pwd_reset_verified_{email}")
+        return Response({"message": "Password reset successful"})
+    except Exception as e:
+        logger.exception("reset_password failed")
+        return Response({"error": str(e)}, status=500)
+
 def _process_student_images(usn, images, student_data, user):
     """
-    Detects face, crops using alignment, saves to disk.
-    Now uses core.face_detector.SCRFDHandler
+    Handles student image saving, cropping, augmentation, and embedding generation.
+    Ensures at least 3 valid face images before proceeding.
     """
-    detector, _ = get_models()
-    if detector is None:
-        print("❌ Detector model not initialized")
-        return 0
-        
     original_dir, augmented_dir = _ensure_student_folder(usn)
     saved_paths = []
 
@@ -138,36 +176,44 @@ def _process_student_images(usn, images, student_data, user):
         save_path = os.path.join(original_dir, f"{usn}_orig_{idx}.jpg")
         img = _decode_base64_to_cv2(b64)
 
-        if img is None: continue
+        if img is None or img.size == 0:
+            print(f"⚠️ Skipping image {idx}: failed to decode.")
+            continue
 
-        # Detect
-        faces = detector.detect(img)
-        if faces:
-            # Largest face
-            face = sorted(faces, key=lambda x: (x['bbox'][2]-x['bbox'][0]) * (x['bbox'][3]-x['bbox'][1]))[-1]
-            
-            # Align
-            if len(face['kps']) == 5:
-                aligned = detector.align_face(img, face['kps'])
-                if aligned is not None:
-                    cv2.imwrite(save_path, aligned)
-                    saved_paths.append(save_path)
-            else:
-                # Fallback crop if kps missing (shouldn't happen with SCRFD)
-                b = [int(c) for c in face['bbox']]
-                crop = img[b[1]:b[3], b[0]:b[2]]
-                if crop.size > 0:
-                    cv2.resize(crop, (112, 112)) # simple resize
-                    cv2.imwrite(save_path, crop)
-                    saved_paths.append(save_path)
-        else:
-            print(f"⚠️ No face detected for image {idx}")
+        # Use DeepFace to detect, align and (optionally) remove background
+        aligned = _deepface.get_aligned_face(img)
+        if aligned is None:
+            print(f"⚠️ DeepFace failed to detect/aligned for image {idx}, skipping.")
+            continue
 
+        # Normalize to ArcFace expected size 112x112 (center-crop then resize)
+        def normalize_face(face_bgr, target=112):
+            h, w = face_bgr.shape[:2]
+            side = min(h, w)
+            cx, cy = w // 2, h // 2
+            x1 = max(0, cx - side // 2)
+            y1 = max(0, cy - side // 2)
+            crop = face_bgr[y1:y1+side, x1:x1+side]
+            interp = cv2.INTER_CUBIC if side < target else cv2.INTER_LINEAR
+            try:
+                return cv2.resize(crop, (target, target), interpolation=interp)
+            except Exception:
+                return cv2.resize(crop, (target, target))
+
+        face_bgr = normalize_face(aligned, target=112)
+
+        # Save as JPEG (convert BGR->RGB for correct colors)
+        face_rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
+        from PIL import Image as PILImage
+        PILImage.fromarray(face_rgb).save(save_path, format='JPEG', quality=95)
+        saved_paths.append(save_path)
+
+    # 🚨 Require at least 3 clear face images
     if len(saved_paths) < 3:
-        print(f"❌ Too few valid images for {usn}. Require 3+.")
+        print(f"❌ Too few valid images for {usn}. Require at least 3 clear faces.")
         return 0
 
-    # Save details
+    # Save / update student record
     Student.objects.update_or_create(
         usn=usn,
         defaults={
@@ -181,31 +227,204 @@ def _process_student_images(usn, images, student_data, user):
         },
     )
 
-    # Augment & Generate Embeddings
-    # 1. Augment (just copying logic from previous, ensuring augment.py still works)
-    # Note: augment_images should create variations of the *aligned* face now.
+    # Augment + generate embeddings
     from .augment import augment_images
     augment_images(original_dir, augmented_dir, num_augmented=50)
 
-    # 2. Rebuild embeddings for ALL (safest to keep consistency) OR just this student.
-    # For production, we should add just this student. 
-    # Let's call a simplified "add_student_embeddings" function or run rebuild logic.
-    # To follow the plan: "Refactor views.py...". 
-    # We will trigger the rebuild script logic inline.
-    
-    from .rebuild_embeddings import rebuild_embeddings
-    rebuild_embeddings() # This refreshes the pickle file
+    from .embeddings import generate_embeddings
+    # generate_embeddings expects the student root folder (contains 'original' and 'augmented')
+    student_root = os.path.dirname(original_dir)
+    res_orig = generate_embeddings(student_root, usn)
+    res_aug = {}  # already covered by single generate_embeddings call above
+    logger.info("generate_embeddings results for %s: original=%s augmented=%s", usn, res_orig, res_aug)
+    print(f"[INFO] Embeddings generated for {usn}: original={res_orig}, augmented={res_aug}")
 
     return len(saved_paths)
 
+
+def _decode_base64_to_cv2(b64_string):
+    """Convert base64 (with or without data URI prefix) → cv2 BGR image."""
+    import base64, re
+    import numpy as np
+    import cv2
+
+    # 🧹 Remove prefix like "data:image/jpeg;base64,"
+    if "," in b64_string:
+        b64_string = b64_string.split(",")[1]
+
+    try:
+        imgdata = base64.b64decode(b64_string)
+        nparr = np.frombuffer(imgdata, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+        if img is None:
+            raise ValueError("cv2.imdecode returned None → corrupted data.")
+
+        return img
+    except Exception as e:
+        print(f"[ERROR] Failed to decode base64: {e}")
+        return None
+
+
 # =========================
-# Views
+# Classifier lazy-loader
+# =========================
+_classifier_cache = None
+_label_encoder_cache = None
+
+def get_classifier():
+    """
+    Lazy-load classifier + label encoder ONCE.
+    Files are expected in MEDIA_ROOT/embeddings/.
+    """
+    global _classifier_cache, _label_encoder_cache
+
+    if _classifier_cache is None or _label_encoder_cache is None:
+        embeddings_dir = os.path.join(settings.MEDIA_ROOT, "embeddings")
+        classifier_path = os.path.join(embeddings_dir, "classifier.pkl")
+        encoder_path = os.path.join(embeddings_dir, "label_encoder.pkl")
+
+        if not os.path.exists(classifier_path) or not os.path.exists(encoder_path):
+            raise FileNotFoundError(
+                "Classifier or label encoder file not found in MEDIA_ROOT/embeddings/. Train/export them first."
+            )
+
+        with open(classifier_path, "rb") as f:
+            _classifier_cache = pickle.load(f)
+        with open(encoder_path, "rb") as f:
+            _label_encoder_cache = pickle.load(f)
+
+    return _classifier_cache, _label_encoder_cache
+
+# =========================
+# API root
 # =========================
 @api_view(["GET"])
 def api_root(request):
     return Response({"message": "API is working!"})
 
+# =========================
+# JWT customization
+# =========================
+class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    def validate(self, attrs):
+        """
+        Custom validation to support email-based login for students.
+        - If username looks like an email, try to find student by email
+        - Also supports USN as username for backward compatibility
+        - Password should be their USN for students
+        """
+        from rest_framework_simplejwt.exceptions import AuthenticationFailed
+        from django.contrib.auth import authenticate
+        
+        username = attrs.get('username')
+        password = attrs.get('password')
+        
+        # Check if username is an email (contains @) - handle student login
+        if '@' in username:
+            user = None
+            student = None
+            
+            # Try username first (since email is now username for students)
+            try:
+                user = User.objects.get(username__iexact=username, role="student")
+                try:
+                    student = user.student_profile
+                except Student.DoesNotExist:
+                    raise AuthenticationFailed("Student profile not found")
+            except User.DoesNotExist:
+                # Not found by username, try by email but filter for students ONLY
+                # Use filter().first() to avoid MultipleObjectsReturned when email matches multiple users
+                user = User.objects.filter(email__iexact=username, role="student").first()
+                
+                if user:
+                    try:
+                        student = user.student_profile
+                    except Student.DoesNotExist:
+                        raise AuthenticationFailed("Student profile not found")
+                else:
+                    # Try Student model as last resort
+                    # Use filter().first() to avoid MultipleObjectsReturned
+                    student = Student.objects.filter(email__iexact=username).first()
+                    if student:
+                        user = student.user
+                    else:
+                        raise AuthenticationFailed("No student found with this email")
+            
+            # Verify password
+            if not user or not student:
+                raise AuthenticationFailed("Invalid authentication data")
+            
+            # Check password against USN or stored password
+            password_valid = False
+            if password == student.usn:
+                password_valid = True
+                # Update password hash if needed
+                if not user.check_password(password):
+                    user.set_password(password)
+                    user.save()
+            elif user.check_password(password):
+                password_valid = True
+            
+            if not password_valid:
+                raise AuthenticationFailed("Invalid email or password")
+            
+            # Replace username in attrs with actual username for parent validation
+            # This ensures parent validate() uses the correct username (not email)
+            attrs['username'] = user.username
+            
+        else:
+            # Not an email - could be USN or regular username
+            # Try to find by username
+            try:
+                user = User.objects.get(username__iexact=username)
+                if user.role == "student":
+                    # It's a student - verify USN password
+                    try:
+                        student = user.student_profile
+                        if password == student.usn:
+                            # Password is USN - update if needed
+                            if not user.check_password(password):
+                                user.set_password(password)
+                                user.save()
+                        elif not user.check_password(password):
+                            raise AuthenticationFailed("Invalid username or password")
+                    except Student.DoesNotExist:
+                        # User exists but no student profile - allow normal auth
+                        pass
+            except User.DoesNotExist:
+                # User not found - let parent handle the error
+                pass
+        
+        # Continue with parent validation (will authenticate using username from attrs)
+        return super().validate(attrs)
+    
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token["username"] = user.username
+        token["role"] = getattr(user, "role", "")
+        return token
 
+class CustomTokenObtainPairView(TokenObtainPairView):
+    serializer_class = CustomTokenObtainPairSerializer
+
+# =========================
+# Protected route
+# =========================
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def protected_route(request):
+    return Response({
+        "message": f"Welcome {request.user.username}, you are authenticated!",
+        "role": getattr(request.user, "role", ""),
+        "first_name": request.user.first_name,
+        "last_name": request.user.last_name
+    })
+
+# =========================
+# Role-based views
+# =========================
 class StudentOnlyView(views.APIView):
     permission_classes = [IsAuthenticated, IsStudent]
     def get(self, request):
@@ -216,170 +435,511 @@ class FacultyOnlyView(views.APIView):
     def get(self, request):
         return Response({"message": "Hello Faculty!"})
 
-# ... Token Views (Unchanged) ...
-class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
-    def validate(self, attrs):
-        from django.contrib.auth import authenticate
-        from rest_framework_simplejwt.exceptions import AuthenticationFailed
-        
-        username = attrs.get('username')
-        password = attrs.get('password')
-
-        # 1. Try standard authentication (Username + Password)
-        # This covers Faculty login (username) and Students who know their username
-        user = authenticate(username=username, password=password)
-
-        # 2. If failed, it might be a Student logging in with Email
-        if not user and username and '@' in username:
-            try:
-                user_obj = User.objects.get(email=username)
-                # Try authenticating with the looked-up username
-                user = authenticate(username=user_obj.username, password=password)
-            except User.DoesNotExist:
-                # No user with this email
-                pass
-
-        if not user:
-            raise AuthenticationFailed('No active account found with the given credentials')
-
-        if not user.is_active:
-            raise AuthenticationFailed('User account is disabled.')
-
-        # If we are here, authentication succeeded using 'user' object
-        # We need to manually construct the data because super().validate() 
-        # normally does the auth itself using 'username' from attrs.
-        # Since we might have switched users (email -> username), we should generate tokens manually
-        # OR just update attrs['username'] to the correct one and call super().
-        
-        attrs['username'] = user.username
-        return super().validate(attrs)
-
-class CustomTokenObtainPairView(TokenObtainPairView):
-    serializer_class = CustomTokenObtainPairSerializer
-
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def protected_route(request):
-    return Response({
-        "message": f"Welcome {request.user.username}, you are authenticated!",
-        "role": getattr(request.user, "role", ""),
-        "is_superuser": request.user.is_superuser,
-        "first_name": request.user.first_name,
-        "last_name": request.user.last_name
-    })
-
-@api_view(["POST"])
-@permission_classes([IsAuthenticated, IsFaculty])
-@parser_classes([MultiPartParser, FormParser])
-def upload_face_images(request):
-    """
-    Multipart upload - legacy support.
-    """
-    return Response({"error": "Multipart upload deprecated in favor of web capture."}, status=400)
-
+# =========================
+# Web capture upload
+# =========================
 @api_view(["POST"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated, IsFaculty])
 def web_capture_upload(request):
     data = request.data
-    # ... Validation logic ...
-    email = data.get("email", "").strip()
-    usn = data.get("usn", "").strip()
-    
-    if not email or not usn:
-        return Response({"error": "Missing USN or Email"}, status=400)
-    
+    required_fields = ["first_name", "last_name", "usn", "phone", "email"]
+    if any(not data.get(f) for f in required_fields):
+        return Response({"error": "Missing required student details."},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    images = data.get("images") or ([data["image"]] if data.get("image") else None)
+    if not images:
+        return Response({"error": "No image(s) provided."}, status=status.HTTP_400_BAD_REQUEST)
+
     try:
         with transaction.atomic():
+            email = data.get("email", "").strip()
+            usn = data["usn"].strip()
+            first_name = data.get("first_name", "")
+            last_name = data.get("last_name", "")
+            
+            if not email:
+                return Response({"error": "Email is required for student registration."},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Use email as username for students
             username = email.lower()
+
+            # Create or get User
             user, created = User.objects.get_or_create(
-                username=username,defaults={"email": email, "role": "student"}
+                username=username,
+                defaults={
+                    "email": email,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "role": "student",
+                },
             )
             if created:
-                user.set_password(usn)
+                user.set_password(usn)  # default password = USN
                 user.save()
-            
-            # Process
-            count = _process_student_images(usn, data.get("images"), data, user)
-            
+            else:
+                # Update email if user exists but email changed
+                if user.email != email:
+                    user.email = email
+                    user.save()
+
+            # Process student images (now crops only face 160x160)
+            count = _process_student_images(usn, images, data, user)
+
+        return Response({
+            "message": "✅ Student registered successfully (faces cropped to 160x160)",
+            "images_saved": count,
+            "username": email,  # Return email as username
+            "password": "USN (default)",
+        })
+
+    except Exception as e:
+        logger.exception("Error processing student images")
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+# =========================
+# Multipart upload (legacy)
+# =========================
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsFaculty])
+@parser_classes([MultiPartParser, FormParser])
+def upload_face_images(request):
+    usn = request.data.get("usn")
+    email = request.data.get("email", "").strip()
+    files = request.FILES.getlist("images")
+    if not usn or not files:
+        return Response({"error": "Missing USN or images"}, status=status.HTTP_400_BAD_REQUEST)
+    
+    if not email:
+        return Response({"error": "Email is required for student registration"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        images_b64 = [base64.b64encode(file.read()).decode() for file in files]
+        with transaction.atomic():
+            # Use email as username
+            username = email.lower()
+            user, created = User.objects.get_or_create(
+                username=username,
+                defaults={
+                    "email": email,
+                    "role": "student",
+                    "first_name": request.data.get("first_name", ""),
+                    "last_name": request.data.get("last_name", ""),
+                }
+            )
+            if created:
+                user.set_password(usn)  # Password is USN
+                user.save()
+            count = _process_student_images(usn.strip(), images_b64, request.data, user)
         return Response({"message": "Student registered successfully", "images_saved": count})
     except Exception as e:
-        logger.exception("Register error")
-        return Response({"error": str(e)}, status=500)
+        logger.exception("Error in multipart upload")
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-# ... recognize_view ...
+# =========================
+# Face Recognition (single)
+# =========================
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsFaculty])
+def recognize_face(request):
+    """
+    Single-image recognition endpoint used for ad-hoc testing.
+    Accepts request.data['image'] as either raw base64 or data-url.
+    Returns { predicted: usn, name, confidence } or predicted="unknown".
+    """
+    image_b64 = request.data.get("image")
+    uploaded_file = request.FILES.get("image")
+
+    if not image_b64 and not uploaded_file:
+        return Response({"error": "No image provided"}, status=status.HTTP_400_BAD_REQUEST)
+
+    img_bytes = None
+    if image_b64:
+        try:
+            b64data = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+            img_bytes = base64.b64decode(b64data)
+        except Exception:
+            return Response({"error": "Invalid base64 image"}, status=status.HTTP_400_BAD_REQUEST)
+    else:
+        img_bytes = uploaded_file.read()
+
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+
+    try:
+        from .embeddings import get_embedding_for_image
+        embedding = get_embedding_for_image(img)  # shape (1, 512)
+
+        clf, le = get_classifier()  # lazy load
+        pred = clf.predict(embedding)
+        confidence = float(np.max(clf.predict_proba(embedding)))
+
+        if confidence < 0.6:
+            return Response({"predicted": "unknown", "confidence": confidence})
+
+        prediction = le.inverse_transform(pred)[0]
+        # Try find student object for name display
+        try:
+            student = Student.objects.get(usn=prediction)
+            name = f"{student.first_name} {student.last_name or ''}".strip()
+        except Student.DoesNotExist:
+            name = prediction
+
+        return Response({"predicted": prediction, "name": name, "confidence": confidence})
+
+    except FileNotFoundError as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception as e:
+        logger.exception("Error during recognition")
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+# =========================
+# Face Recognition (session)
+# =========================
+
+# Load ArcFace embedder once (classifier loads lazily)
+from .arcface_embedder import ArcFaceEmbedder
+embedder = ArcFaceEmbedder()
+
+# Google Sheets settings
+SHEET_ID = "your_google_sheet_id"
+SHEET_RANGE = "Attendance!A:E"
+SERVICE_ACCOUNT_FILE = os.path.join(settings.BASE_DIR, "creds.json")
+
+def log_to_google_sheet(usn, name, period, status="Present"):
+    """
+    Append a row to Google Sheet. If creds or API call fails,
+    log the error but do NOT crash the request.
+    """
+    try:
+        creds = Credentials.from_service_account_file(
+            SERVICE_ACCOUNT_FILE,
+            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        )
+        service = build("sheets", "v4", credentials=creds)
+        sheet = service.spreadsheets()
+
+        values = [[str(date.today()), period, usn, name, status]]
+        body = {"values": values}
+        sheet.values().append(
+            spreadsheetId=SHEET_ID,
+            range=SHEET_RANGE,
+            valueInputOption="USER_ENTERED",
+            body=body,
+        ).execute()
+    except Exception as e:
+        logger.error(f"Sheets logging failed: {e}")
+
+# -----------------------
+# Start Attendance Session
+# -----------------------
+from threading import Timer
+from datetime import datetime
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsFaculty])
+def start_attendance(request):
+    """
+    Start an attendance session.
+    Frontend POST JSON:
+      { "period": "...", "class_strength": 30 }
+    Returns: { "message": "...", "session_id": <id> }
+    """
+    period = request.data.get("period")
+    class_strength = int(request.data.get("class_strength", 0))
+
+    if not period:
+        return Response({"error": "Missing period"}, status=400)
+
+    # ✅ Create session
+    session = AttendanceSession.objects.create(
+        faculty=request.user,
+        period=period,
+        class_strength=class_strength,
+        date=datetime.now().date(),
+        started_at=datetime.now(),
+        active=True
+    )
+
+    # ✅ Auto-stop after 15 minutes
+    def auto_end():
+        try:
+            session.refresh_from_db()  # get latest from DB
+            if session.active:
+                print(f"⏰ Auto-ending session {session.id} after 15 minutes")
+                fake_request = type("req", (), {"data": {"session_id": session.id}})()
+                end_attendance(fake_request)
+        except Exception as e:
+            print("⚠️ Auto end failed:", e)
+
+    Timer(15 * 60, auto_end).start()
+
+    return Response({
+        "message": f"Attendance session started for Period {period}",
+        "session_id": session.id,
+        "period": period,
+        "start_time": session.started_at
+    })
+
+import base64
+import cv2
+import numpy as np
+from datetime import datetime
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from django.conf import settings
+from pathlib import Path
+import pickle
+
+from .models import Student, Attendance
+from core.embeddings import _get_embedder
+
+# 🔹 Paths to stored models — match embeddings.py
+EMB_DIR = Path(settings.MEDIA_ROOT) / "embeddings"
+CLASSIFIER_PATH = EMB_DIR / "classifier.pkl"
+LABEL_ENCODER_PATH = EMB_DIR / "label_encoder.pkl"
+
+# Embedder (ArcFace embedder used by helper functions)
+embedder = _get_embedder()
+
+# Globals for lazy loading
+_classifier = None
+_label_encoder = None
+
+# Confidence threshold for marking unknown
+
+def _load_models():
+    """Lazy-load classifier and label encoder from disk."""
+    global _classifier, _label_encoder
+    if _classifier is None or _label_encoder is None:
+        if not CLASSIFIER_PATH.exists() or not LABEL_ENCODER_PATH.exists():
+            raise FileNotFoundError(
+                "Classifier/Label encoder not found. Please run registration or rebuild embeddings."
+            )
+        with open(CLASSIFIER_PATH, "rb") as f:
+            _classifier = pickle.load(f)
+        with open(LABEL_ENCODER_PATH, "rb") as f:
+            _label_encoder = pickle.load(f)
+    return _classifier, _label_encoder
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def recognize_view(request):
     """
-    Open-set recognition using Cosine Distance.
+    Multi-face recognition using ArcFace embeddings + KNN/SVC.
+    - Accepts base64 image
+    - Detects faces
+    - Predicts USN with probability
+    - Logs attendance if confidence >= threshold
     """
-    detector, recognizer = get_models()
-    embeddings_db = get_stored_embeddings() # format: { usn: np.array([512]) } (mean embedding)
-    
-    image_data = request.data.get("image")
-    if not image_data: return Response({"error": "No image"}, status=400)
-    
     try:
-        img = _decode_base64_to_cv2(image_data)
-        if img is None: raise ValueError("Bad image")
-        
-        # Detect
-        faces = detector.detect(img)
-        logger.info(f"Faces detected: {len(faces)}")
-        
-        results = []
-        for face in faces:
-            # Align
-            if len(face['kps']) == 5:
-                aligned = detector.align_face(img, face['kps'])
-            else:
-                continue # Skip if alignment impossible
-            
-            # Embed
-            emb = recognizer.get_embedding(aligned)
-            if emb is None: continue
-            
-            # Match
-            best_usn = "unknown"
-            best_dist = 1.0
-            
-            for usn, stored_emb in embeddings_db.items():
-                # Cosine distance = 1 - cosine_similarity
-                # embeddings are L2 normalized, so similarity = dot product
-                sim = np.dot(emb, stored_emb)
-                dist = 1.0 - sim
+        classifier, label_encoder = get_classifier()
+    except Exception as e:
+        return Response({"error": f"Model load error: {e}"}, status=500)
+
+    image_data = request.data.get("image")
+    period = request.data.get("period")
+    if not image_data:
+        return Response({"error": "No image provided"}, status=400)
+
+    try:
+        # --- Decode base64 frame ---
+        img_bytes = base64.b64decode(image_data)
+        frame = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("Invalid frame data")
+        frame_h, frame_w = frame.shape[:2]
+
+        # --- Detect + embed using ArcFace analyzer (local ONNX models) ---
+        from .face_analyzer import get_analyzer
+        analyzer = get_analyzer()
+        analyzer_results = analyzer.get(frame)
+        print(f"🧑 Faces detected: {len(analyzer_results)}")
+
+        faces_data, recognized_students = [], []
+        recognized_usns = set()
+
+        for f_obj in analyzer_results:
+            try:
+                # f_obj.bbox is [x1, y1, x2, y2]
+                x1, y1, x2, y2 = [int(v) for v in f_obj.bbox]
+                x, y, w, h = x1, y1, x2 - x1, y2 - y1
+                if w <= 0 or h <= 0:
+                    continue
+
+                emb = f_obj.embedding.reshape(1, -1).astype("float32")
+
+                # --- Prediction ---
+                usn_pred, confidence, second_conf = "unknown", 0.0, 0.0
+                predicted_usn = None
                 
-                if dist < best_dist:
-                    best_dist = dist
-                    best_usn = usn
-            
-            # Threshold
-            if best_dist > COSINE_THRESHOLD:
-                label = "unknown"
-            else:
-                label = best_usn
-                
-            results.append({
-                "usn": label,
-                "confidence": 1.0 - best_dist, # pseudo-confidence
-                "bbox": [int(x) for x in face['bbox']]
-            })
-            
-        # For session logging, we usually take the most prominent face
-        primary_match = results[0] if results else {"usn": "unknown"}
-        
+                # For normalized embeddings, euclidean distance in embedding space
+                try:
+                    if hasattr(classifier, "kneighbors"):  # KNN classifier
+                        # Get k nearest neighbors using euclidean distance
+                        k = min(5, getattr(classifier, 'n_neighbors', 3))
+                        distances, indices = classifier.kneighbors(emb, n_neighbors=k)
+                        distances = distances[0]  # euclidean distances
+                        indices_flat = indices[0]
+
+                        # Debug: show neighbor sample indices and distances
+                        print(f"[DEBUG] kneighbors indices={indices_flat}, distances={distances}")
+
+                        # If classifier exposes predict_proba, prefer it (SVC with prob or similar)
+                        if hasattr(classifier, 'predict_proba'):
+                            probs = classifier.predict_proba(emb)[0]
+                            best_enc = int(np.argmax(probs))
+                            second_enc = int(np.argsort(probs)[-2]) if len(probs) > 1 else best_enc
+                            confidence = float(probs[best_enc])
+                            second_conf = float(probs[second_enc])
+                            predicted_usn = label_encoder.classes_[best_enc]
+                            print(f"[DEBUG] predict_proba used. best_enc={best_enc}, label={predicted_usn}, conf={confidence}, probs_head={probs[:5]}")
+                        else:
+                            # Convert euclidean distances to similarities and aggregate per-class
+                            similarities = np.exp(-distances)
+                            # classifier._y holds the encoded label for each training sample (scikit-learn KNN)
+                            if hasattr(classifier, '_y'):
+                                neigh_enc = classifier._y[indices_flat]
+                                print(f"[DEBUG] neighbor encoded labels: {neigh_enc}")
+                                class_scores = {}
+                                for enc, sim in zip(neigh_enc, similarities):
+                                    class_scores[enc] = class_scores.get(enc, 0.0) + float(sim)
+
+                                # Sort classes by aggregated score
+                                sorted_scores = sorted(class_scores.items(), key=lambda x: x[1], reverse=True)
+                                best_enc = sorted_scores[0][0]
+                                second_enc = sorted_scores[1][0] if len(sorted_scores) > 1 else best_enc
+                                total_score = sum(v for _, v in sorted_scores) or 1.0
+                                confidence = float(sorted_scores[0][1] / total_score)
+                                second_conf = float(sorted_scores[1][1] / total_score) if len(sorted_scores) > 1 else 0.0
+                                predicted_usn = label_encoder.classes_[best_enc]
+                                print(f"[DEBUG] aggregated class_scores={class_scores}, best_enc={best_enc}, label={predicted_usn}")
+                        # Additional debug: show classifier and label encoder mappings
+                        try:
+                            cls_map = getattr(classifier, 'classes_', None)
+                            print(f"[DEBUG] classifier.classes_={cls_map}, label_encoder.classes_={label_encoder.classes_}")
+                        except Exception:
+                            pass
+
+                        # If we still don't have a predicted_usn (no predict_proba and no _y aggregation),
+                        # use the classifier.predict() fallback to get an encoded label.
+                        if predicted_usn is None:
+                            try:
+                                pred_enc = int(classifier.predict(emb)[0])
+                                predicted_usn = label_encoder.classes_[pred_enc]
+                                confidence = float(np.exp(-distances[0]))
+                                second_conf = float(np.exp(-distances[1])) if len(distances) > 1 else 0.0
+                                print(f"[DEBUG] Fallback predict used. pred_enc={pred_enc}, label={predicted_usn}, conf_approx={confidence}")
+                            except Exception:
+                                # leave predicted_usn as None and confidence as-is
+                                pass
+
+                        # Require confident match with clear separation from second-best
+                        # Loosened thresholds to reduce false negatives observed in tests
+                        UNKNOWN_THRESHOLD = 0.60
+                        MARGIN = 0.05
+
+                        accepted = False
+                        print(f"[DEBUG] Before acceptance check: predicted_usn={predicted_usn}, confidence={confidence}, second_conf={second_conf}")
+                        if confidence >= UNKNOWN_THRESHOLD and (confidence - second_conf) >= MARGIN:
+                            usn_pred = predicted_usn
+                            accepted = True
+
+                        print(f"🎯 KNN Pred={predicted_usn}, conf={confidence:.3f}, second={second_conf:.3f}, accepted={accepted}")
+                    
+                    # Fallback: use predict_proba if available (for SVC with probability=True)
+                    elif hasattr(classifier, "predict_proba"):
+                        probs = classifier.predict_proba(emb)[0]
+                        best_idx = int(np.argmax(probs))
+                        second_idx = int(np.argsort(probs)[-2]) if len(probs) > 1 else best_idx
+
+                        confidence = float(probs[best_idx])
+                        second_conf = float(probs[second_idx])
+                        predicted_usn = label_encoder.classes_[best_idx]
+
+                        UNKNOWN_THRESHOLD = 0.5
+                        MARGIN = 0.1
+
+                        if confidence >= UNKNOWN_THRESHOLD and (confidence - second_conf) >= MARGIN:
+                            usn_pred = predicted_usn
+
+                        print(f"📊 SVC Pred={predicted_usn}, conf={confidence:.3f}, "
+                              f"second={second_conf:.3f}, margin={confidence - second_conf:.3f}, "
+                              f"accepted={usn_pred != 'unknown'}")
+                    
+                    else:
+                        # Last resort: simple prediction without confidence
+                        pred_label_enc = classifier.predict(emb)[0]
+                        usn_pred = label_encoder.inverse_transform([pred_label_enc])[0]
+                        confidence = 0.85
+                        print(f"✓ Simple Pred={usn_pred}, conf={confidence:.3f}")
+                        
+                except Exception as pred_err:
+                    print(f"⚠️ Prediction failed: {pred_err}")
+                    import traceback
+                    traceback.print_exc()
+                    confidence = 0.0
+
+                # --- Map to student + log attendance ---
+                student_name = "Unknown"
+                # If we have a predicted USN (passed thresholds) keep it in the response
+                # but only log attendance when the corresponding Student exists in the DB.
+                if usn_pred != "unknown":
+                    try:
+                        student = Student.objects.get(usn=usn_pred)
+                        student_name = f"{student.first_name} {student.last_name or ''}".strip()
+
+                        if not Attendance.objects.filter(
+                            student=student, date=datetime.now().date(), period=period
+                        ).exists():
+                            Attendance.objects.create(
+                                student=student, date=datetime.now().date(),
+                                period=period, status="Present"
+                            )
+
+                        recognized_usns.add(usn_pred)
+                        recognized_students.append({
+                            "usn": usn_pred,
+                            "name": student_name,
+                            "status": "Present",
+                            "confidence": round(confidence, 3)
+                        })
+                    except Student.DoesNotExist:
+                        # Keep the predicted USN in the response but don't create attendance
+                        # Student record is missing; return name as Unknown and don't mark present.
+                        recognized_students.append({
+                            "usn": usn_pred,
+                            "name": "Unknown",
+                            "status": "NotLogged",
+                            "confidence": round(confidence, 3)
+                        })
+
+                faces_data.append({
+                    "x": x, "y": y, "w": w, "h": h,
+                    "usn": usn_pred,
+                    "name": student_name,
+                    "confidence": round(confidence, 3),
+                    "color": "green" if usn_pred != "unknown" else "red"
+                })
+
+            except Exception as fe:
+                print("⚠️ Face loop error:", fe)
+                continue
+
         return Response({
-            "detected": len(results),
-            "results": results,
-            "primary": primary_match
+            "students": recognized_students,
+            "period": period,
+            "count_present": len(recognized_usns),
+            "faces": faces_data,
+            "frame_w": frame_w, "frame_h": frame_h
         })
 
     except Exception as e:
-        logger.exception("Recog error")
+        print("❌ Error in recognize_view:", e)
         return Response({"error": str(e)}, status=500)
-
-
 
 
 
@@ -388,59 +948,6 @@ def recognize_view(request):
 # -----------------------
 from datetime import datetime
 from threading import Timer
-
-#-----------------------
-# Start Attendance Session
-# -----------------------
-@api_view(["POST"])
-@permission_classes([IsAuthenticated, IsFaculty])
-def start_attendance(request):
-    """
-    Start an attendance session.
-    Frontend POST JSON:
-      { "period": "...", "class_strength": 30 }
-    """
-    period = request.data.get("period")
-    class_strength = int(request.data.get("class_strength", 0))
-
-    if not period:
-        return Response({"error": "Missing period"}, status=400)
-
-    try:
-        session = AttendanceSession.objects.create(
-            faculty=request.user,
-            period=period,
-            class_strength=class_strength,
-            date=datetime.now().date(),
-            started_at=datetime.now(),
-            active=True
-        )
-
-        # ✅ Auto-stop after 15 minutes
-        def auto_end():
-            try:
-                session.refresh_from_db()  # get latest from DB
-                if session.active:
-                    print(f"⏰ Auto-ending session {session.id} after 15 minutes")
-                    # Ideally calling a service function, but for now calling usage of end_attendance logic 
-                    # requires a request object or similar. Simpler to just mark inactive here.
-                    session.active = False
-                    session.ended_at = datetime.now()
-                    session.save()
-            except Exception as e:
-                print("⚠️ Auto end failed:", e)
-
-        Timer(15 * 60, auto_end).start()
-
-        return Response({
-            "message": f"Attendance session started for Period {period}",
-            "session_id": session.id,
-            "period": period,
-            "start_time": session.started_at
-        })
-    except Exception as e:
-        logger.exception("Start session error")
-        return Response({"error": str(e)}, status=500)
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, IsFaculty])
@@ -882,113 +1389,3 @@ def faculty_attendance_records(request):
         "available_periods": all_periods,
         "recent_dates": [str(d) for d in all_dates]
     })
-
-
-# =========================
-# Forgot Password (OTP)
-# =========================
-import random
-from django.core.mail import send_mail
-from django.utils import timezone
-from .models import PasswordResetOTP
-
-@api_view(["POST"])
-@permission_classes([]) # Public endpoint
-def send_otp(request):
-    """
-    1. Check if email exists in Student records.
-    2. Generate OTP.
-    3. Send Email.
-    """
-    email = request.data.get("email", "").strip().lower()
-    if not email:
-        return Response({"error": "Email is required"}, status=400)
-
-    # Check if student exists
-    if not Student.objects.filter(email=email).exists():
-        return Response({"error": "No student found with this email."}, status=404)
-
-    # Generate OTP
-    otp = f"{random.randint(100000, 999999)}"
-    
-    # Save to DB (Delete old OTPs for this email first)
-    PasswordResetOTP.objects.filter(email=email).delete()
-    
-    PasswordResetOTP.objects.create(
-        email=email,
-        otp=otp,
-        expires_at=timezone.now() + timezone.timedelta(minutes=10) # 10 min validity
-    )
-
-    # Send Email
-    try:
-        send_mail(
-            subject="Password Reset OTP - Smart Attendance System",
-            message=f"Your OTP for password reset is: {otp}\n\nIt expires in 10 minutes.",
-            from_email=settings.EMAIL_HOST_USER,
-            recipient_list=[email],
-            fail_silently=False,
-        )
-        return Response({"message": "OTP sent to your email."})
-    except Exception as e:
-        logger.error(f"Email send failed: {e}")
-        return Response({"error": "Failed to send email. Check server logs."}, status=500)
-
-
-@api_view(["POST"])
-@permission_classes([])
-def verify_otp(request):
-    """
-    Verify if OTP matches and is valid.
-    """
-    email = request.data.get("email", "").strip().lower()
-    otp = request.data.get("otp", "").strip()
-
-    if not email or not otp:
-        return Response({"error": "Email and OTP required"}, status=400)
-
-    try:
-        record = PasswordResetOTP.objects.filter(email=email).latest('created_at')
-        if record.otp == otp and record.is_valid():
-            return Response({"message": "OTP Verified"})
-        else:
-            return Response({"error": "Invalid or expired OTP"}, status=400)
-    except PasswordResetOTP.DoesNotExist:
-        return Response({"error": "Invalid OTP request"}, status=400)
-
-
-@api_view(["POST"])
-@permission_classes([])
-def reset_password(request):
-    """
-    Reset password using verified OTP.
-    """
-    email = request.data.get("email", "").strip().lower()
-    otp = request.data.get("otp", "").strip()
-    new_password = request.data.get("new_password", "").strip()
-
-    if not email or not otp or not new_password:
-        return Response({"error": "Missing fields"}, status=400)
-
-    # Verify OTP again to be safe
-    try:
-        record = PasswordResetOTP.objects.filter(email=email).latest('created_at')
-        if not (record.otp == otp and record.is_valid()):
-             return Response({"error": "Invalid or expired OTP"}, status=400)
-    except PasswordResetOTP.DoesNotExist:
-        return Response({"error": "Invalid OTP request"}, status=400)
-
-    # Reset Password
-    try:
-        student = Student.objects.get(email=email)
-        user = student.user
-        user.set_password(new_password)
-        user.save()
-
-        # Clean up OTP
-        record.delete()
-
-        return Response({"message": "Password reset successfully. You can now login."})
-    except Student.DoesNotExist:
-        return Response({"error": "Student not found"}, status=404)
-

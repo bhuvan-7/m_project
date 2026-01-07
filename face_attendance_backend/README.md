@@ -9,7 +9,7 @@ A Flask-based web application that uses face recognition for real-time attendanc
 - 📊 Interactive dashboard with filters (Name, Date, Period)
 - 📤 Download attendance records as CSV
 - 📧 Send filtered records as PDF via email
-- 🧠 Face recognition powered by deep learning (FaceNet or similar)
+- 🧠 Face recognition powered by deep learning (ArcFace - w600k_r50.onnx)
 
 ---
 

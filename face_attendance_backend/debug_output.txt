@@ -1,0 +1,63 @@
+Image shape: (160, 160, 3)
+
+=== Testing Raw Input (0-255) ===
+Checking first few outputs for Stride 8 (12800 rows)
+
+Tensor 0: Shape (12800, 1)
+
+Tensor 1: Shape (3200, 1)
+
+Tensor 2: Shape (800, 1)
+
+Tensor 3: Shape (12800, 4)
+BBox (Stride 8):
+Row 0: [0.555023   0.7181338  0.74382365 0.8175131 ]
+Row 1: [0.9827876  1.0432436  0.98688745 1.1500734 ]
+
+Tensor 4: Shape (3200, 4)
+
+Tensor 5: Shape (800, 4)
+
+Tensor 6: Shape (12800, 10)
+Landmarks (Stride 8):
+Row 0: [-0.2289109  -0.13138837  0.08497978 -0.1418317  -0.14276016  0.01977554
+ -0.13837795  0.32251117  0.06053247  0.3086223 ]
+Row 1: [-0.38892484 -0.22914964  0.08398096 -0.27674574 -0.19702975 -0.0859081
+ -0.23488623  0.463183    0.08007981  0.4241008 ]
+
+Tensor 7: Shape (3200, 10)
+
+Tensor 8: Shape (800, 10)
+
+=== Testing Normalized Input (x-127.5)/128 ===
+Out 0: Shape (12800, 1), Min: 0.000, Max: 0.027, Mean: 0.004
+Out 1: Shape (3200, 1), Min: 0.002, Max: 0.027, Mean: 0.008
+Out 2: Shape (800, 1), Min: 0.002, Max: 0.036, Mean: 0.010
+Out 3: Shape (12800, 4), Min: 0.101, Max: 2.701, Mean: 1.262
+Out 4: Shape (3200, 4), Min: 0.911, Max: 3.298, Mean: 2.018
+Out 5: Shape (800, 4), Min: -0.001, Max: 4.254, Mean: 1.250
+Out 6: Shape (12800, 10), Min: -1.533, Max: 1.599, Mean: 0.055
+Out 7: Shape (3200, 10), Min: -1.535, Max: 1.748, Mean: 0.084
+Out 8: Shape (800, 10), Min: -1.616, Max: 2.045, Mean: 0.083
+
+=== Testing Raw Input (0-255) ===
+Out 0: Shape (12800, 1), Min: 0.000, Max: 0.388, Mean: 0.013
+Out 1: Shape (3200, 1), Min: 0.000, Max: 0.237, Mean: 0.012
+Out 2: Shape (800, 1), Min: 0.003, Max: 0.041, Mean: 0.010
+Out 3: Shape (12800, 4), Min: 0.258, Max: 3.918, Mean: 1.600
+Out 4: Shape (3200, 4), Min: 0.900, Max: 4.641, Mean: 2.359
+Out 5: Shape (800, 4), Min: -0.001, Max: 3.618, Mean: 1.268
+Out 6: Shape (12800, 10), Min: -1.970, Max: 2.534, Mean: 0.131
+Out 7: Shape (3200, 10), Min: -1.621, Max: 2.302, Mean: 0.184
+Out 8: Shape (800, 10), Min: -1.327, Max: 1.623, Mean: 0.096
+
+=== Testing 0-1 Input (img/255) ===
+Out 0: Shape (12800, 1), Min: 0.000, Max: 0.019, Mean: 0.003
+Out 1: Shape (3200, 1), Min: 0.002, Max: 0.022, Mean: 0.008
+Out 2: Shape (800, 1), Min: 0.002, Max: 0.036, Mean: 0.011
+Out 3: Shape (12800, 4), Min: 0.118, Max: 2.678, Mean: 1.291
+Out 4: Shape (3200, 4), Min: 0.892, Max: 3.393, Mean: 2.035
+Out 5: Shape (800, 4), Min: -0.001, Max: 4.131, Mean: 1.238
+Out 6: Shape (12800, 10), Min: -1.464, Max: 1.551, Mean: 0.049
+Out 7: Shape (3200, 10), Min: -1.448, Max: 1.715, Mean: 0.085
+Out 8: Shape (800, 10), Min: -1.530, Max: 2.100, Mean: 0.085

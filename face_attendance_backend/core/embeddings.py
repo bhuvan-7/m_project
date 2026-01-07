@@ -4,12 +4,12 @@ import os
 import logging
 import numpy as np
 import pickle
-import cv2
-import insightface
-from insightface.app import FaceAnalysis
-from insightface.utils import face_align
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import LabelEncoder, normalize
 from django.conf import settings
-from PIL import Image
+import cv2
+from .arcface_embedder import ArcFaceEmbedder
+from .deepface_handler import get_deepface_handler
 
 # Paths inside MEDIA_ROOT/embeddings
 EMB_DIR = os.path.join(settings.MEDIA_ROOT, "embeddings")
@@ -19,81 +19,57 @@ EMB_PATH = os.path.join(EMB_DIR, "embeddings.npz")
 CLF_PATH = os.path.join(EMB_DIR, "classifier.pkl")
 ENC_PATH = os.path.join(EMB_DIR, "label_encoder.pkl")
 
-# Path to the custom ONNX model
-MODEL_PATH = os.path.join(settings.BASE_DIR, "models", "w600k_r50.onnx")
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load InsightFace (ArcFace) - Singleton
-# buffalo_l includes detection (SCRFD) and recognition (ArcFace w/ ResNet100)
-# We use it primarily for detection now.
-_det_app = FaceAnalysis(allowed_modules=['detection'], name='buffalo_l', root='~/.insightface')
-_det_app.prepare(ctx_id=0, det_size=(640, 640))
+_embedder = ArcFaceEmbedder()
+_deepface = get_deepface_handler()
 
-# Load Custom Recognition Model
-if os.path.exists(MODEL_PATH):
-    _rec_handler = insightface.model_zoo.get_model(MODEL_PATH)
-    _rec_handler.prepare(ctx_id=0)
-else:
-    logger.error(f"Custom model not found at {MODEL_PATH}")
-    _rec_handler = None
+def _get_embedder():
+    return _embedder
 
-def _get_app():
-    return _det_app
+def get_embedding_from_bgr(face_bgr):
+    """Return L2-normalized ArcFace embedding for a 112x112 BGR face image."""
+    arr = np.asarray(face_bgr)
+    if arr.ndim != 3 or arr.shape[:2] != (112, 112):
+        # try resize
+        arr = cv2.resize(arr, (112, 112))
+    emb = _embedder.get_embedding(arr)
+    return emb
 
-def get_embedding(img_bgr):
-    """
-    Return 512D normalized embedding using Custom ArcFace Model.
-    Expects BGR numpy array (standard OpenCV format).
-    """
-    if _rec_handler is None:
-        logger.error("Recognition model is not loaded.")
-        return None
 
-    # Detect faces
-    faces = _det_app.get(img_bgr)
-    
-    if not faces:
-        # Fallback details omitted
-        return None
-        
-    # Assume the largest face is the target
-    face = sorted(faces, key=lambda x: (x.bbox[2]-x.bbox[0]) * (x.bbox[3]-x.bbox[1]))[-1]
-    
-    # Align Face
-    if hasattr(face, 'kps') and face.kps is not None:
-        norm_face = face_align.norm_crop(img_bgr, landmark=face.kps)
-        # Get Embedding
-        embedding = _rec_handler.get(norm_face)
-        # In some versions, get() returns list or invalid shape, check it
-        # Usually for ONNX model handler in insightface, .get(img) returns embedding directly 
-        # or we might need named outputs. 
-        # Standard InsightFace model.get returns the embedding.
-        
-        # Check if embedding needs normalization (usually models output normalized, but let's ensure)
-        # If it's a raw ONNX run, it might be different, but insightface.model_zoo.get_model wraps it.
-        if isinstance(embedding, list):
-             embedding = embedding[0]
-             
-        # Normalize just in case
-        norm = np.linalg.norm(embedding)
-        if norm > 0:
-            embedding = embedding / norm
-            
-        return embedding.flatten()
-    
-    return None
+def get_embedding_for_image(pil_image):
+    """Accept a PIL Image (RGB) or numpy array (BGR/RGB), align via DeepFace and return shape (1,512) embedding."""
+    try:
+        # Convert PIL to BGR numpy if necessary
+        if hasattr(pil_image, 'convert'):
+            rgb = pil_image.convert('RGB')
+            arr = np.asarray(rgb)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        else:
+            # assume numpy array
+            arr = np.asarray(pil_image)
+            # if looks like RGB convert
+            if arr.shape[-1] == 3:
+                bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if arr.dtype == np.uint8 else arr
+            else:
+                bgr = arr
+
+        # Align using DeepFaceHandler (it will return BGR crop)
+        aligned = _deepface.get_aligned_face(bgr)
+        if aligned is None:
+            raise ValueError('No face detected/aligned')
+
+        emb = get_embedding_from_bgr(aligned).reshape(1, -1)
+        return emb
+    except Exception as e:
+        logger.exception('get_embedding_for_image failed: %s', e)
+        raise
 
 def generate_embeddings(student_root, label):
     """
     Generate embeddings for both 'original' and 'augmented' images of a student.
     Saves embeddings into media/embeddings and retrains classifier if >= 2 classes.
     """
-    # Imports inside to avoid circular deps if any, but standard imports are top-level
-    from sklearn.neighbors import KNeighborsClassifier
-    from sklearn.preprocessing import LabelEncoder
-
     X_new, y_new = [], []
 
     for subfolder in ["original", "augmented"]:
@@ -107,17 +83,13 @@ def generate_embeddings(student_root, label):
                 continue
             img_path = os.path.join(folder_path, filename)
             try:
-                # InsightFace/OpenCV expects BGR
-                img_pil = Image.open(img_path).convert('RGB')
-                img_np = np.array(img_pil) 
-                img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
-
-                embedding = get_embedding(img_bgr)
-                if embedding is not None:
-                    X_new.append(embedding)
-                    y_new.append(label)
-                else:
-                    logger.warning("No face detected in %s", filename)
+                # Read aligned face saved during registration (BGR)
+                img_bgr = cv2.imread(img_path)
+                if img_bgr is None:
+                    raise ValueError('Failed to read image')
+                embedding = get_embedding_from_bgr(img_bgr)
+                X_new.append(embedding)
+                y_new.append(label)
             except Exception as e:
                 logger.warning("Skipping %s: %s", img_path, e)
 
@@ -136,8 +108,18 @@ def generate_embeddings(student_root, label):
     if os.path.exists(EMB_PATH):
         data = np.load(EMB_PATH, allow_pickle=True)
         X_old, y_old = data["X"], data["y"]
-        X = np.concatenate((X_old, X_new), axis=0)
-        y = np.concatenate((y_old, y_new), axis=0)
+        # Remove any existing embeddings for this label to avoid duplicates on re-registration
+        try:
+            mask = (y_old != label)
+            X_old_filtered = X_old[mask]
+            y_old_filtered = y_old[mask]
+        except Exception:
+            # If shapes/types unexpected, fall back to conservative concat
+            X_old_filtered = X_old
+            y_old_filtered = y_old
+
+        X = np.concatenate((X_old_filtered, X_new), axis=0)
+        y = np.concatenate((y_old_filtered, y_new), axis=0)
     else:
         X, y = X_new, y_new
 
@@ -154,6 +136,7 @@ def generate_embeddings(student_root, label):
     classes_count = len(label_encoder.classes_)
     if classes_count > 1:
         # For normalized embeddings, euclidean distance is more reliable
+        # (cosine distance doesn't work well on normalized vectors)
         classifier = KNeighborsClassifier(
             n_neighbors=min(3, classes_count - 1),
             metric="euclidean",
@@ -178,5 +161,20 @@ def generate_embeddings(student_root, label):
         logger.warning("Only one class found → classifier not trained yet (need >=2 classes).")
 
     logger.info("generate_embeddings result: embeddings_added=%d, total_embeddings=%d", len(X_new), len(X))
+
+    # Also save per-student average embeddings (embeddings.pkl) for quick lookup
+    try:
+        avg_map = {}
+        for cls in np.unique(y):
+            cls_idx = np.where(y == cls)[0]
+            if len(cls_idx) > 0:
+                avg_map[cls] = np.mean(X[cls_idx], axis=0)
+
+        pkl_path = os.path.join(EMB_DIR, "embeddings.pkl")
+        with open(pkl_path, "wb") as f:
+            pickle.dump(avg_map, f)
+        logger.info("Saved embeddings.pkl with %d entries", len(avg_map))
+    except Exception as e:
+        logger.warning("Failed to save embeddings.pkl: %s", e)
 
     return {"embeddings_added": len(X_new), "total_embeddings": len(X)}
