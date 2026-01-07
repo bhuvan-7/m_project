@@ -1,0 +1,45 @@
+============================================================
+VERIFYING AUTHENTICATION AFTER PASSWORD RESET
+============================================================
+
+============================================================
+TESTING FACULTY LOGIN
+============================================================
+
+Test 1: Faculty user 'Bhuvan' with password 'password123'
+   ✓ SUCCESS - Authenticated as Bhuvan
+   - Role: faculty
+   - Is superuser: True
+
+Test 2: Faculty user 'test_faculty' with password 'password123'
+   ✓ SUCCESS - Authenticated as test_faculty
+   - Role: faculty
+   - Is superuser: True
+
+============================================================
+TESTING STUDENT LOGIN
+============================================================
+
+Test 3: Student 'Bhuvan' with email + USN
+   - Email: bhuvanshetty1904@gmail.com
+   - USN: 4MH22CA008
+   ✓ SUCCESS - Authenticated as bhuvanshetty1904@gmail.com
+   - Role: student
+
+============================================================
+SUMMARY
+============================================================
+
+✓ Faculty authentication: WORKING
+✓ Student authentication: WORKING
+
+You can now login with:
+----------------------------------------
+Faculty Portal:
+  Username: Bhuvan
+  Password: password123
+
+Student Portal:
+  Email: bhuvanshetty1904@gmail.com
+  Password: 4MH22CA008
+============================================================

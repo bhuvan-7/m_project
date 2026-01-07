@@ -1,0 +1,51 @@
+============================================================
+FACULTY USERS:
+============================================================
+Username: Bhuvan
+Email: bhuvanshetty1904@gmail.com
+Role: faculty
+Is superuser: True
+Has usable password: True
+Is active: True
+----------------------------------------
+
+============================================================
+STUDENT USERS:
+============================================================
+Username: bhuvanshetty1904@gmail.com
+Email: bhuvanshetty1904@gmail.com
+Role: student
+Has usable password: True
+USN: 4MH22CA008
+Name: Bhuvan M
+----------------------------------------
+Username: likhithgblikhithgb@gmail.com
+Email: likhithgblikhithgb@gmail.com
+Role: student
+Has usable password: True
+USN: 4MH22CA020
+Name: Likhith GB
+----------------------------------------
+Username: aishwaryabharadwaj606@gmail.com
+Email: aishwaryabharadwaj606@gmail.com
+Role: student
+Has usable password: True
+USN: 4MH22CA003
+Name: Aishwarya MB
+----------------------------------------
+Username: spoorthi0223@gmail.com
+Email: spoorthi0223@gmail.com
+Role: student
+Has usable password: True
+USN: 4MH22CA048
+Name: Spoorthi HR
+----------------------------------------
+Username: test_faculty
+Email: test_faculty@example.com
+Role: student
+Has usable password: True
+No student profile found!
+----------------------------------------
+
+Total faculty: 1
+Total students: 5

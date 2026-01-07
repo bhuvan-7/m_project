@@ -1,0 +1,43 @@
+============================================================
+TESTING FACULTY LOGIN
+============================================================
+
+Faculty user found: Bhuvan
+Email: bhuvanshetty1904@gmail.com
+Role: faculty
+Is superuser: True
+
+Testing Django authenticate()...
+Has usable password: True
+  Testing password 'password123': FAILED
+  Testing password 'admin': FAILED
+  Testing password 'Bhuvan': FAILED
+
+============================================================
+TESTING STUDENT LOGIN
+============================================================
+
+Student user found: bhuvanshetty1904@gmail.com
+Email: bhuvanshetty1904@gmail.com
+Role: student
+
+Student USN: 4MH22CA008
+Student Name: Bhuvan M
+
+Testing Django authenticate() with email as username...
+  Email + USN: SUCCESS
+  Username + USN: SUCCESS
+
+Password check (USN): True
+
+============================================================
+TESTING test_faculty USER
+============================================================
+
+Username: test_faculty
+Email: test_faculty@example.com
+Role: student
+Is superuser: True
+Has usable password: True
+
+ISSUE: This user has role='student' but username suggests it should be faculty!
