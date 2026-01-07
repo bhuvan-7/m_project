@@ -15,6 +15,7 @@ const Recognition = () => {
   const captureCanvasRef = useRef(null);
   const drawCanvasRef = useRef(null);
   const captureIntervalRef = useRef(null);
+  const busyRef = useRef(false);
   const frameSizeRef = useRef({ w: 320, h: 240 });
 
   // ---------------- TIMER LOGIC ----------------
@@ -134,13 +135,28 @@ const Recognition = () => {
     const capture = captureCanvasRef.current;
     if (!video || !capture) return;
 
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 480;
-    capture.width = w;
-    capture.height = h;
+    // Avoid sending a new frame while previous request is still processing
+    if (busyRef.current) return;
+    busyRef.current = true;
+
+    // Use configured frame size to reduce payload and processing cost
+    const frame_w = frameSizeRef.current.w || 320;
+    const frame_h = frameSizeRef.current.h || 240;
+    capture.width = frame_w;
+    capture.height = frame_h;
 
     const ctx = capture.getContext("2d");
-    ctx.drawImage(video, 0, 0, w, h);
+    // draw scaled frame to capture canvas
+    try {
+      ctx.drawImage(video, 0, 0, frame_w, frame_h);
+    } catch (e) {
+      // fallback to full-size draw
+      const w = video.videoWidth || 640;
+      const h = video.videoHeight || 480;
+      capture.width = w;
+      capture.height = h;
+      ctx.drawImage(video, 0, 0, w, h);
+    }
     const dataUrl = capture.toDataURL("image/jpeg");
     const base64Image = dataUrl.split(",")[1];
 
@@ -184,6 +200,9 @@ const Recognition = () => {
     } catch (err) {
       console.error("captureAndRecognize error:", err);
     }
+    finally {
+      busyRef.current = false;
+    }
   };
 
   // ---------------- START / STOP ----------------
@@ -217,11 +236,12 @@ const Recognition = () => {
         }
       });
 
+      // Capture at ~0.8-1.2s intervals; keep slightly conservative to avoid backlog
       captureIntervalRef.current = setInterval(() => {
         captureAndRecognize().catch((err) =>
           console.error("Frame loop error:", err)
         );
-      }, 800);
+      }, 1200);
     } catch (err) {
       console.error("camera error:", err);
       alert("Cannot access webcam — check permissions or other apps using camera.");

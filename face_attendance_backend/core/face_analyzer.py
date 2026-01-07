@@ -35,7 +35,7 @@ class FaceAnalyzer:
                 self.det_model_path,
                 "",
                 (640, 640),
-                0.6, # score threshold
+                0.45, # score threshold (lowered to be more sensitive)
                 0.3, # nms threshold
                 5000 # top k
             )

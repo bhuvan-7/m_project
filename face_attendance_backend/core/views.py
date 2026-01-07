@@ -762,6 +762,13 @@ def recognize_view(request):
         faces_data, recognized_students = [], []
         recognized_usns = set()
 
+        # Cache already marked students for this date/period to avoid per-face DB queries
+        already_marked_usns = set(
+            Attendance.objects.filter(
+                date=datetime.now().date(), period=period
+            ).values_list("student__usn", flat=True)
+        )
+
         for f_obj in analyzer_results:
             try:
                 # f_obj.bbox is [x1, y1, x2, y2]
@@ -892,13 +899,12 @@ def recognize_view(request):
                         student = Student.objects.get(usn=usn_pred)
                         student_name = f"{student.first_name} {student.last_name or ''}".strip()
 
-                        if not Attendance.objects.filter(
-                            student=student, date=datetime.now().date(), period=period
-                        ).exists():
+                        if usn_pred not in already_marked_usns:
                             Attendance.objects.create(
                                 student=student, date=datetime.now().date(),
                                 period=period, status="Present"
                             )
+                            already_marked_usns.add(usn_pred)
 
                         recognized_usns.add(usn_pred)
                         recognized_students.append({
